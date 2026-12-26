@@ -1,0 +1,10 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "build": { "beforeBuildCommand": "pnpm build && pnpm helper" },
+  "bundle": {
+    "resources": {
+      "../helper/claude/dist/inkwell-claude-helper.exe": "inkwell-claude-helper.exe",
+      "../third_party/bun/LICENSE.md": "licenses/bun/LICENSE.md"
+    }
+  }
+}

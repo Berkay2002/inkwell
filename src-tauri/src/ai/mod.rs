@@ -1,7 +1,7 @@
 //! The AI assistant: chat, summaries and cited answers about an open document, powered by the
 //! user's own subscription through the locally logged-in CLI of their choice: Codex (ChatGPT,
 //! `codex app-server`) or Claude Code (`claude`, see `claude/`). No API keys; Inkwell itself keeps
-//! only the path of a `claude` the user picked (Claude Code keeps its usual local session
+//! only the path of a `claude` the user picked and how to run it (Claude Code keeps its usual local session
 //! transcripts of a chat, as it does for any run). Text leaves the machine only on an explicit user
 //! action. `connect/` is the other direction: the user's own AI apps working in the open document.
 
@@ -23,7 +23,9 @@ use crate::engine::{DocId, Engine, OutlineItem, pool::class};
 pub use chat::Assistant;
 use chat::{AskRequest, ChatEvent, Prepared, Status};
 pub use provider::{Hub, Provider, ProviderId};
-use std::path::{Path, PathBuf};
+use claude::ClaudeProvider;
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use tauri::ipc::Channel;
@@ -197,42 +199,60 @@ pub fn ai_set_permissions(ai: Ai<'_>, doc: DocId, mode: tools::Mode) {
 
 const CLAUDE_FILE: &str = "claude.json";
 
+/// The Claude settings (`claude.json`).
+#[derive(Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ClaudeSetup {
+    /// The `claude` the user picked.
+    path: Option<PathBuf>,
+    /// Through the Agent SDK's helper instead of directly.
+    sdk: bool,
+}
+
+impl ClaudeSetup {
+    fn of(claude: &ClaudeProvider) -> Self {
+        Self { path: claude.executable(), sdk: claude.uses_sdk() }
+    }
+}
+
 fn claude_file(app: &AppHandle) -> Option<PathBuf> {
-    app.path().app_config_dir().ok().map(|d| d.join(CLAUDE_FILE))
+    // a scratch run keeps its own, as it does the recent files
+    let scratch = std::env::var_os("INKWELL_DATA_DIR").filter(|d| !d.is_empty()).map(PathBuf::from);
+    scratch.or_else(|| app.path().app_config_dir().ok()).map(|d| d.join(CLAUDE_FILE))
 }
 
-fn save_claude_path(app: &AppHandle, path: Option<&Path>) {
-    let Some(file) = claude_file(app) else { return };
-    match path {
-        Some(p) => {
-            if let Some(d) = file.parent() {
-                let _ = std::fs::create_dir_all(d);
-            }
-            let body = serde_json::json!({ "path": p.to_string_lossy() });
-            let tmp = file.with_extension("json.tmp");
-            if std::fs::write(&tmp, body.to_string()).is_ok() {
-                let _ = std::fs::rename(&tmp, &file);
-            }
-        }
-        None => {
-            let _ = std::fs::remove_file(&file);
-        }
+fn save_claude(app: &AppHandle, hub: &Hub) -> Result<(), String> {
+    let file = claude_file(app).ok_or("The settings folder was not found.")?;
+    let tmp = file.with_extension("json.tmp");
+    let body = serde_json::to_vec(&ClaudeSetup::of(hub.claude())).map_err(|e| e.to_string())?;
+    file.parent()
+        .map_or(Ok(()), std::fs::create_dir_all)
+        .and_then(|()| std::fs::write(&tmp, body))
+        .and_then(|()| std::fs::rename(&tmp, &file))
+        .map_err(|e| format!("The setting could not be saved: {e}"))
+}
+
+/// Picks up the choices of an earlier run (called once at startup). The picked file is vetted again, not started;
+/// one that is gone or no longer qualifies is dropped.
+pub fn restore_claude(app: &AppHandle, hub: &Hub) {
+    let saved = claude_file(app).and_then(|f| std::fs::read(f).ok());
+    let Some(s) = saved.and_then(|b| serde_json::from_slice::<ClaudeSetup>(&b).ok()) else { return };
+    hub.claude().use_sdk(s.sdk);
+    if s.path.is_some_and(|p| !hub.claude().restore_executable(&p)) {
+        let _ = save_claude(app, hub);
     }
 }
 
-/// Picks up the file the user chose in an earlier run (called once at startup). The file is vetted
-/// again, not started; one that is gone or no longer qualifies is dropped.
-pub fn restore_claude_path(app: &AppHandle, hub: &Hub) {
-    let Some(file) = claude_file(app) else { return };
-    let saved = std::fs::read(&file)
-        .ok()
-        .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
-        .and_then(|v| v.get("path").and_then(|p| p.as_str().map(PathBuf::from)));
-    if let Some(p) = saved {
-        if !hub.claude().restore_executable(&p) {
-            save_claude_path(app, None);
-        }
-    }
+#[tauri::command]
+pub fn ai_claude_setup(ai: Ai<'_>) -> ClaudeSetup {
+    ClaudeSetup::of(ai.claude())
+}
+
+/// Claude Code directly, or through the Claude Agent SDK. An open chat goes on from its next question.
+#[tauri::command]
+pub fn ai_claude_use_sdk(app: AppHandle, ai: Ai<'_>, on: bool) -> Result<(), String> {
+    ai.claude().use_sdk(on);
+    save_claude(&app, &ai)
 }
 
 /// Shows the file dialog for `claude`. A file that is not Claude Code is an error with a message;
@@ -250,23 +270,17 @@ pub async fn ai_pick_claude_path(app: AppHandle, window: Window, ai: Ai<'_>) -> 
             return Ok(None);
         };
         let chosen = ai.claude().choose_executable(&picked)?;
-        save_claude_path(&app, Some(&chosen));
+        save_claude(&app, &ai)?;
         Ok(Some(chosen.to_string_lossy().into_owned()))
     })
     .await?
 }
 
-/// The file the user chose, or `None` while Inkwell looks for `claude` itself.
-#[tauri::command]
-pub fn ai_claude_path(ai: Ai<'_>) -> Option<String> {
-    ai.claude().executable().map(|p| p.to_string_lossy().into_owned())
-}
-
 /// Forgets the chosen file: Inkwell looks for `claude` itself again.
 #[tauri::command]
-pub fn ai_clear_claude_path(app: AppHandle, ai: Ai<'_>) {
+pub fn ai_clear_claude_path(app: AppHandle, ai: Ai<'_>) -> Result<(), String> {
     ai.claude().clear_executable();
-    save_claude_path(&app, None);
+    save_claude(&app, &ai)
 }
 
 /// The document was closed: drop its chats and cached text.

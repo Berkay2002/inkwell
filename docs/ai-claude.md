@@ -34,11 +34,11 @@ Hard line, enforced in `ai/claude/exe.rs` and covered by tests:
   from Rust (`ai_pick_claude_path`); Rust checks that it is an absolute local path (no `\\server\share`
   or device path), named `claude.exe` / `claude` (or the npm `claude.cmd` shim), and that
   `--version` answers `… (Claude Code)`, then keeps it in `claude.json` in the app config folder and
-  restores it, vetted again, at startup. `ai_claude_path` reads it back, `ai_clear_claude_path` forgets
+  restores it, vetted again, at startup. `ai_claude_setup` reads it back, `ai_clear_claude_path` forgets
   it. Nothing about it is in `localStorage` (a path saved there by an earlier build is ignored);
 * Claude Code writes its usual local session transcripts for a chat (under `~/.claude/projects`),
   as it does for any `claude -p` run, and Inkwell resumes a conversation from that id. Inkwell itself
-  persists nothing of the chat; only the path of a picked `claude` is stored;
+  persists nothing of the chat; only the path of a picked `claude` and how to run it are stored;
 * every value on the child's command line is attached to its flag (`--model=<id>`, `--effort=<level>`,
   `--resume=<uuid>`), the model id has to be one of the CLI's own list or plain letters, digits and
   `. _ - [ ]` that does not begin with a dash, and a conversation id has to be a UUID: the webview
@@ -75,6 +75,8 @@ claude -p --input-format stream-json --output-format stream-json --verbose --inc
   `--help` lists it (asked once per executable): an older CLI would refuse to start with an unknown
   option. 100k is the smallest value the CLI accepts.
 * The child lives in a Job object with kill-on-close: it dies with Inkwell however Inkwell dies.
+* A new child is first asked for its account (`initialize`, answered in about 0.15 s without a model call). One that does
+  not answer within 30 s, or says it uses an API key, is stopped before the question is sent.
 * A turn is one `user` message on stdin; the `system/init` event at the start of every turn carries
   the `session_id` (kept for `--resume` if the child has to be restarted) and `apiKeySource`. If
   that says anything but `none` / OAuth, the turn is refused as above.
@@ -142,9 +144,9 @@ Three states, all in the panel:
 * Claude starts on **Haiku, medium effort** (`claudeModel` "haiku", `claudeEffort` "medium") for new
   installs and for settings saved while nothing had been chosen (stored `null`); a choice made in the
   picker is kept. If the CLI's list does not offer the model, the CLI's own default is used.
-* The provider's mark (OpenAI for Codex, Claude for Claude Code; simple-icons, CC0, drawn in the text
-  colour, `providerMarks.tsx`, noted in `third_party/THIRD-PARTY-NOTICES.txt`) is on the toolbar toggle,
-  the picker, its menu rows and the sign-in / consent cards.
+* The provider's sign (the OpenAI mark for Codex; a plain chat icon for Claude, since Anthropic allows its names in
+  plain text but not its logos; `providerMarks.tsx`) is on the toolbar toggle, the picker, its menu rows and the
+  sign-in / consent cards.
   Screens (`scripts/provider-shots.mjs`, the real status of the installed CLI):
 * Consent is per provider: "Send this document to Anthropic?" for Claude, with the note
   "Uses your Claude Code login; usage counts against your Claude plan."
@@ -161,11 +163,61 @@ looks like an option refused before a child starts, a non-UUID conversation id n
 that is not Claude Code (or not named like it, relative, or a network path) never chosen. The Codex tests are unchanged except the replaced
 "edited document gets a new thread" (see above). Frontend: `src/lib/aiStore.test.ts`.
 
+## Two ways to run it
+
+"Claude settings" (the assistant's menu, or the command palette) offers **Claude Code**, the default, which starts the
+user's `claude` directly, and **Claude Agent SDK**, which runs the same `claude` with the same sign-in through Anthropic's
+SDK. The choice is `sdk` in `claude.json`. It applies from the next question: the conversation starts again the other way
+with `--resume`, so it keeps its history.
+
+The SDK needs a JavaScript runtime, so it lives in a program of its own, `inkwell-claude-helper.exe`
+(`helper/claude/index.ts`, compiled with bun). It calls the SDK's `query()` with the user's own `claude` and hands its
+messages on as JSON lines; `ai/claude/helper.rs` stands in for `proc.rs`. Finding and checking the program, the
+environment, `mcp.json`, the gate, the cards, the tools and the mapping to `ChatEvent` are the same code for both.
+
+* **Never a silent switch.** A helper that is missing, does not start, stops, or has not started Claude Code within 30 s
+  is said so, with a button "Use Claude Code instead".
+* **A helper that hangs.** Every `claude` the helper starts is also put in a Job object of its own by Inkwell, so stopping
+  one question ends that `claude` at once without the helper. A helper that has not reported that end after 3 s is
+  ended too; the other chats start again, with their history, at their next question.
+* Status and the model list always ask `claude` directly.
+
+What the SDK does by itself, and how the promises above are kept (each has a test in `ai/claude/tests.rs`):
+
+* it can copy the user's login file (`sessionStore`): never used; the test locks a decoy login file and everything still works;
+* it asks the model for a chat title in a second request, with the question and its excerpts in it (1,341 tokens in the check):
+  a fixed `title` stops that;
+* it puts the MCP token on the command line or needs Claude Code 2.1.326: it gets the private `mcp.json` instead;
+* it adds four variables to the environment: `CLAUDE_AGENT_SDK_VERSION`, `CLAUDE_CODE_ENTRYPOINT`,
+  `CLAUDE_CODE_SDK_READS_SESSION_STATE` and `BUN_ENABLE_CRASH_REPORTING` (`0`). Nothing else joins the allowlist;
+* `canUseTool` denies whatever is not Inkwell's (directly: `--permission-prompts none`).
+
+Look for more of this at every update of the SDK. Its version is pinned in `helper/claude/package.json`; change it there,
+in `bun.lock` and in `third_party/THIRD-PARTY-NOTICES.txt` together.
+
+**Shipping it.** `pnpm helper` builds it and `pnpm release` puts it in the installer (`src-tauri/tauri.release.conf.json`),
+next to `inkwell.exe`. The SDK is not open source ("All rights reserved"), so neither it nor the built program is in this
+repo; it comes from npm at build time and its notice is in the third-party notices. The copies of Claude Code the SDK
+offers as optional packages are left out (`--omit=optional`). A development build looks for the helper next to its own
+`inkwell.exe`: copy it to `src-tauri/target/debug`. To run every Claude test through it:
+`INKWELL_CLAUDE_HELPER=<path> cargo test --lib ai::claude`.
+
+Measured on 2026-12-26 with Claude Code 2.1.358, SDK 0.3.358, Haiku at medium effort, a two-page made-up contract, both ways in turn:
+
+| | Claude Code | Claude Agent SDK |
+|---|---|---|
+| memory at rest, one chat (private) | 183 MB | 178 MB + 120 MB for the helper |
+| memory at rest, five chats (private) | 924 MB | 902 MB + 117 MB |
+| first word, new chat (5) | middle 1.85 s, 1.08 to 2.26 s | middle 1.70 s, 1.08 to 1.89 s |
+| first word, follow-up (2) | 0.49 and 0.52 s | 0.54 and 0.59 s |
+
+Older versions of Claude Code are not tried with this SDK.
+
 ## Deviations from the brief, for the record
 
 * `ChatEvent::Reset` is new (see the table).
 * `Status` gained `version`; `ai_status`, `ai_prepare` and `ai_ask` take an optional `provider`
-  (default Codex); `ai_pick_claude_path`, `ai_claude_path` and `ai_clear_claude_path` are new (the
+  (default Codex); `ai_pick_claude_path`, `ai_claude_setup` and `ai_clear_claude_path` are new (the
   first draft had a webview-supplied `ai_set_claude_path`, removed after the security review); the
   managed state is `ai::Hub`, not `Assistant`.
 * Editing keeps the Codex thread too (see above).

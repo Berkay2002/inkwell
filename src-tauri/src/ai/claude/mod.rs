@@ -11,6 +11,7 @@
 //! Flags verified against Claude Code 2.1.296 (see docs/ai-claude.md).
 
 mod exe;
+mod helper;
 pub(super) mod mcp;
 pub(super) mod private;
 mod proc;
@@ -25,6 +26,7 @@ use super::text::{self, Citation, DocText, Task};
 use super::tools;
 use super::tools::{DocHost, Mode, Tool};
 use crate::engine::DocId;
+use helper::{Child, Helper};
 use mcp::{Handler, McpServer};
 use proc::{CLOSED, Proc};
 use serde_json::{Value, json};
@@ -39,6 +41,10 @@ use std::time::{Duration, Instant};
 const IDLE_TIMEOUT: Duration = Duration::from_secs(180);
 /// An interrupt the child has not answered by now is a kill.
 const INTERRUPT_GRACE: Duration = Duration::from_secs(5);
+/// A child that has not said it is up by now does not start.
+const START_LIMIT: Duration = Duration::from_secs(30);
+/// The Agent SDK's helper, a program of its own next to Inkwell's (`helper/claude`).
+const HELPER: &str = if cfg!(windows) { "inkwell-claude-helper.exe" } else { "inkwell-claude-helper" };
 /// Same limit as Codex's approval card (see `chat.rs`).
 const APPROVAL_TIMEOUT: Duration = Duration::from_secs(240);
 const MODELS_TTL: Duration = Duration::from_secs(600);
@@ -110,7 +116,11 @@ struct ActiveTurn {
 }
 
 struct Running {
-    proc: Arc<Proc>,
+    proc: Arc<dyn Child>,
+    /// Through the Agent SDK's helper.
+    sdk: bool,
+    /// It said it is up and whose account it runs on (`confirm`).
+    confirmed: bool,
     mcp: McpServer,
     /// The private folder of this child: its working directory and its MCP config.
     dir: PathBuf,
@@ -201,6 +211,12 @@ pub struct ClaudeProvider {
     /// Whether the executable last looked at knows `--autocompact` (an older CLI would refuse to
     /// start with it), by program path, size and modification time (an update asks again).
     autocompact: Mutex<Option<(ExeKey, bool)>>,
+    start_limit: Duration,
+    /// The user's choice: run `claude` through the Agent SDK's helper instead of directly.
+    sdk: AtomicBool,
+    helper_exe: PathBuf,
+    /// The one helper of all documents, started when first needed.
+    helper: Mutex<Option<Arc<Helper>>>,
 }
 
 /// Which build of an executable a cached answer is about.
@@ -263,6 +279,10 @@ impl ClaudeProvider {
             models: Mutex::new(None),
             chosen: Mutex::new(None),
             autocompact: Mutex::new(None),
+            start_limit: START_LIMIT,
+            sdk: AtomicBool::new(false),
+            helper_exe: std::env::current_exe().ok().and_then(|e| Some(e.parent()?.join(HELPER))).unwrap_or_default(),
+            helper: Mutex::new(None),
         }
     }
 
@@ -306,6 +326,15 @@ impl ClaudeProvider {
         *self.chosen.lock().unwrap() = path;
         *self.models.lock().unwrap() = None;
         *self.autocompact.lock().unwrap() = None;
+    }
+
+    pub fn uses_sdk(&self) -> bool {
+        self.sdk.load(Ordering::SeqCst)
+    }
+
+    /// Applies from the next question: `ensure_child` starts the conversation again the new way, with `--resume`.
+    pub fn use_sdk(&self, on: bool) {
+        self.sdk.store(on, Ordering::SeqCst);
     }
 
     pub fn set_approval_timeout(&self, d: Duration) {
@@ -360,6 +389,7 @@ impl ClaudeProvider {
             models: Vec::new(),
             error: None,
             version: None,
+            hint: None,
         };
         let Some(l) = self.launch() else {
             st.error = Some("Claude Code is not installed.".into());
@@ -392,6 +422,10 @@ impl ClaudeProvider {
         if st.logged_in {
             st.models = self.models_for(&l, &env);
         }
+        if self.uses_sdk() && !self.helper_exe.is_file() {
+            let f = helper_failure("is missing from Inkwell's folder");
+            (st.error, st.hint) = (Some(f.message), f.hint);
+        }
         st
     }
 
@@ -409,6 +443,19 @@ impl ClaudeProvider {
     }
 
     // ---- the child --------------------------------------------------------------------------
+
+    fn helper(&self) -> Result<Arc<Helper>, Failure> {
+        let mut g = self.helper.lock().unwrap();
+        if let Some(h) = g.as_ref().filter(|h| h.proc.is_alive()) {
+            return Ok(h.clone());
+        }
+        if !self.helper_exe.is_file() {
+            return Err(helper_failure("is missing from Inkwell's folder"));
+        }
+        let h = Helper::start(&self.helper_exe, &self.env_for_child()).map_err(|_| helper_failure("did not start"))?;
+        *g = Some(h.clone());
+        Ok(h)
+    }
 
     /// Whether this CLI lists `--autocompact` in its own `--help` (asked once per executable).
     fn knows_autocompact(&self, l: &Launch, env: &[(String, String)]) -> bool {
@@ -530,15 +577,16 @@ impl ClaudeProvider {
         model: Option<&str>,
         effort: Option<&str>,
         rev: u32,
-    ) -> Result<Arc<Proc>, Failure> {
+    ) -> Result<Arc<dyn Child>, Failure> {
         let _start = session.start.lock().unwrap();
         if session.closed.load(Ordering::SeqCst) {
             return Err(Failure::new("The document is not open any more."));
         }
         let mut st = session.state.lock().unwrap();
         st.note_rev(rev);
+        let sdk = self.uses_sdk();
         if let Some(r) = &st.running {
-            if r.proc.is_alive() && r.model.as_deref() == model && r.effort.as_deref() == effort {
+            if r.proc.is_alive() && r.sdk == sdk && r.model.as_deref() == model && r.effort.as_deref() == effort {
                 return Ok(r.proc.clone());
             }
         }
@@ -572,15 +620,36 @@ impl ClaudeProvider {
             let _ = std::fs::remove_dir_all(&dir);
             return Err(Failure::new(format!("Could not prepare Claude: {e}")));
         }
-        let mut args = l.args.clone();
         let env = self.env_for_child();
         let autocompact = self.knows_autocompact(&l, &env);
-        args.extend(self.args_for(&cfg, model, effort, st.session_id.as_deref(), autocompact));
-        match Proc::spawn(&l.program, &args, &env, &dir) {
+        let resume = st.session_id.as_deref();
+        let started = if sdk {
+            let start = json!({
+                "program": l.program,
+                "args": l.args,
+                "cwd": dir,
+                "env": env_map(&env),
+                "mcp": cfg,
+                "system": text::BASE_INSTRUCTIONS,
+                "model": model,
+                "effort": effort.filter(|e| EFFORTS.contains(e)),
+                "resume": resume.filter(|r| is_session_id(r)),
+                "autocompact": autocompact.then_some(AUTOCOMPACT),
+            });
+            let chat = self.helper().and_then(|h| h.open(start).map_err(Failure::new));
+            chat.map(|(c, rx)| (c as Arc<dyn Child>, rx))
+        } else {
+            let mut args = l.args.clone();
+            args.extend(self.args_for(&cfg, model, effort, resume, autocompact));
+            Proc::spawn(&l.program, &args, &env, &dir).map(|(p, rx)| (p as Arc<dyn Child>, rx)).map_err(Failure::new)
+        };
+        match started {
             Ok((proc, rx)) => {
                 *session.rx.lock().unwrap() = Some(rx);
                 st.running = Some(Running {
                     proc: proc.clone(),
+                    sdk,
+                    confirmed: false,
                     mcp,
                     dir,
                     model: model.map(str::to_string),
@@ -591,7 +660,44 @@ impl ClaudeProvider {
             Err(e) => {
                 mcp.stop();
                 let _ = std::fs::remove_dir_all(&dir);
-                Err(Failure::new(e))
+                Err(e)
+            }
+        }
+    }
+
+    /// Before a new child gets its first question: it is up, and it runs on the user's plan. False: cancelled.
+    fn confirm(&self, rx: &Receiver<Value>, proc: &Arc<dyn Child>, session: &Session) -> Result<bool, Failure> {
+        proc.send(&initialize_request());
+        let deadline = Instant::now() + self.start_limit;
+        let not_up = |why| match self.uses_sdk() {
+            true => helper_failure(why),
+            false => Failure::hinted("Claude Code did not start in time. Ask again to restart it.", "dead"),
+        };
+        loop {
+            if session.cancel.load(Ordering::SeqCst) {
+                return Ok(false);
+            }
+            if Instant::now() > deadline {
+                return Err(not_up("did not start Claude Code in time"));
+            }
+            match rx.recv_timeout(Duration::from_millis(100)) {
+                // (an old CLI that says nothing about its account still does in the turn's init event)
+                Ok(m) if m["type"] == "control_response" => {
+                    key_in_use(m.pointer("/response/response/account/apiKeySource"))?;
+                    if let Some(r) = session.state.lock().unwrap().running.as_mut() {
+                        r.confirmed = true;
+                    }
+                    return Ok(true);
+                }
+                Ok(m) if m["type"] == CLOSED => {
+                    // the helper's own end, not that of the `claude` in it
+                    if self.uses_sdk() && self.helper.lock().unwrap().as_ref().is_none_or(|h| !h.proc.is_alive()) {
+                        return Err(not_up("stopped"));
+                    }
+                    return Err(closed(proc));
+                }
+                Err(RecvTimeoutError::Disconnected) => return Err(closed(proc)),
+                _ => {}
             }
         }
     }
@@ -679,22 +785,33 @@ impl ClaudeProvider {
                 return Err(Failure::new("Claude Code stopped unexpectedly. Ask again to restart it."));
             }
         }
-        let sent_ok = proc.send(&json!({
-            "type": "user",
-            "message": { "role": "user", "content": [{ "type": "text", "text": input }] },
-        }));
-        {
-            let mut st = session.state.lock().unwrap();
-            st.intro_sent |= first;
-            st.sent.extend(fresh);
-            st.stale = false;
-        }
+        let confirmed = session.state.lock().unwrap().running.as_ref().is_some_and(|r| r.confirmed);
+        let ready = if confirmed { Ok(true) } else { self.confirm(&rx, &proc, session) };
         let prep_ms = t0.elapsed().as_millis() as u64;
-        sink(ChatEvent::Status { phase: "thinking" });
-        let outcome = if sent_ok {
-            self.stream(&rx, &proc, session, &turn, t0, sink)
-        } else {
-            Err(Failure::new("Claude Code stopped unexpectedly. Ask again to restart it."))
+        let outcome = match ready {
+            Err(f) => Err(f),
+            Ok(false) => {
+                self.drop_child(session);
+                Ok(Streamed::Interrupted)
+            }
+            Ok(true) => {
+                let sent_ok = proc.send(&json!({
+                    "type": "user",
+                    "message": { "role": "user", "content": [{ "type": "text", "text": input }] },
+                }));
+                {
+                    let mut st = session.state.lock().unwrap();
+                    st.intro_sent |= first;
+                    st.sent.extend(fresh);
+                    st.stale = false;
+                }
+                sink(ChatEvent::Status { phase: "thinking" });
+                if sent_ok {
+                    self.stream(&rx, &proc, session, &turn, t0, sink)
+                } else {
+                    Err(Failure::new("Claude Code stopped unexpectedly. Ask again to restart it."))
+                }
+            }
         };
         *session.turn.lock().unwrap() = None;
         *session.rx.lock().unwrap() = Some(rx);
@@ -703,7 +820,7 @@ impl ClaudeProvider {
             Ok(Streamed::Completed(c)) => c,
             Err(f) => {
                 // after these the child may still be writing the turn we gave up on
-                if matches!(f.hint, Some("dead" | "login" | "env")) {
+                if matches!(f.hint, Some("dead" | "login" | "env" | "helper")) {
                     self.drop_child(session);
                 }
                 // a resumed conversation the CLI no longer has: the next question starts a new one
@@ -752,7 +869,7 @@ impl ClaudeProvider {
     fn stream(
         &self,
         rx: &Receiver<Value>,
-        proc: &Arc<Proc>,
+        proc: &Arc<dyn Child>,
         session: &Arc<Session>,
         turn: &Arc<ActiveTurn>,
         t0: Instant,
@@ -817,14 +934,7 @@ impl ClaudeProvider {
                     if cancelled() {
                         return Ok(Streamed::Interrupted);
                     }
-                    let tail = proc.stderr_tail();
-                    let tail = tail.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or_default().trim().to_string();
-                    let message = if tail.is_empty() {
-                        "Claude Code stopped unexpectedly. Ask again to restart it.".to_string()
-                    } else {
-                        format!("Claude Code stopped: {tail}")
-                    };
-                    return Err(Failure { message, hint: Some("dead") });
+                    return Err(closed(proc));
                 }
                 "system" => {
                     if msg.get("subtype").and_then(Value::as_str) == Some("init") {
@@ -832,15 +942,7 @@ impl ClaudeProvider {
                             session.state.lock().unwrap().session_id = Some(id.to_string());
                         }
                         // OAuth reports "none"; any other source means something else would be billed
-                        if let Some(src) = msg.get("apiKeySource").and_then(Value::as_str) {
-                            if src != "none" && src != "oauth" {
-                                return Err(Failure::hinted(
-                                    "Claude Code is set to use an API key, not your Claude plan. Inkwell only uses \
-                                     your plan (`claude login`), so it stopped.",
-                                    "env",
-                                ));
-                            }
-                        }
+                        key_in_use(msg.get("apiKeySource"))?;
                     }
                 }
                 "stream_event" => {
@@ -901,6 +1003,43 @@ enum Streamed {
     Interrupted,
 }
 
+/// `why` finishes "The Claude Agent SDK helper …".
+fn helper_failure(why: &str) -> Failure {
+    Failure::hinted(
+        format!("The Claude Agent SDK helper {why}. You can use Claude Code directly instead, or install Inkwell again."),
+        "helper",
+    )
+}
+
+/// The child is gone: its own last words, if it had any.
+fn closed(proc: &Arc<dyn Child>) -> Failure {
+    let tail = proc.stderr_tail();
+    let tail = tail.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or_default().trim();
+    let message = if tail.is_empty() {
+        "Claude Code stopped unexpectedly. Ask again to restart it.".to_string()
+    } else {
+        format!("Claude Code stopped: {tail}")
+    };
+    Failure::hinted(message, "dead")
+}
+
+/// Refuses a `claude` that says it uses an API key.
+fn key_in_use(source: Option<&Value>) -> Result<(), Failure> {
+    match source.and_then(Value::as_str) {
+        None | Some("none" | "oauth") => Ok(()),
+        Some(_) => Err(Failure::hinted(
+            "Claude Code is set to use an API key, not your Claude plan. Inkwell only uses your plan (`claude login`), \
+             so it stopped.",
+            "env",
+        )),
+    }
+}
+
+/// `claude` answers this at once, without asking the model anything: its models and its account.
+fn initialize_request() -> Value {
+    json!({ "type": "control_request", "request_id": "inkwell-init", "request": { "subtype": "initialize" } })
+}
+
 fn interrupt_request() -> Value {
     json!({ "type": "control_request", "request_id": "inkwell-interrupt", "request": { "subtype": "interrupt" } })
 }
@@ -947,6 +1086,11 @@ fn finish(r: &Value, assistant_error: Option<&str>, limited: bool, cancelled: bo
         "durationApiMs": r.get("duration_api_ms"),
     });
     Ok(Streamed::Completed(Completed { text: result.to_string(), first_ms, usage: Some(usage) }))
+}
+
+/// Later entries win, as they do in `Command::envs`.
+fn env_map(env: &[(String, String)]) -> Value {
+    env.iter().map(|(k, v)| (k.clone(), Value::from(v.as_str()))).collect::<serde_json::Map<_, _>>().into()
 }
 
 /// The user's environment as the process has it (a variable that is not valid Unicode is read lossily).
@@ -1012,13 +1156,13 @@ fn probe_models(l: &Launch, env: &[(String, String)]) -> Option<Vec<ModelInfo>> 
         .map(|s| s.to_string()),
     );
     let (proc, rx) = Proc::spawn(&l.program, &args, env, &dir).ok()?;
-    proc.send(&json!({ "type": "control_request", "request_id": "inkwell-init", "request": { "subtype": "initialize" } }));
+    proc.send(&initialize_request());
     let deadline = Instant::now() + Duration::from_secs(15);
     let mut out = None;
     while let Some(left) = deadline.checked_duration_since(Instant::now()) {
         match rx.recv_timeout(left) {
             Ok(m) if m.get("type").and_then(Value::as_str) == Some("control_response") => {
-                out = m.pointer("/response/response/models").and_then(Value::as_array).map(|a| a.iter().filter_map(model_info).collect());
+                out = m.pointer("/response/response/models").map(models_in);
                 break;
             }
             Ok(m) if m.get("type").and_then(Value::as_str) == Some(CLOSED) => break,
@@ -1028,6 +1172,10 @@ fn probe_models(l: &Launch, env: &[(String, String)]) -> Option<Vec<ModelInfo>> 
     }
     proc.kill();
     out
+}
+
+fn models_in(list: &Value) -> Vec<ModelInfo> {
+    list.as_array().map(|a| a.iter().filter_map(model_info).collect()).unwrap_or_default()
 }
 
 fn model_info(m: &Value) -> Option<ModelInfo> {

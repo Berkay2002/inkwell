@@ -308,6 +308,7 @@ pub(super) mod job {
         AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
         JobObjectExtendedLimitInformation, SetInformationJobObject, TerminateJobObject,
     };
+    use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_SET_QUOTA, PROCESS_TERMINATE};
 
     /// The handle as an integer, so the type is Send + Sync.
     pub struct Job(usize);
@@ -341,6 +342,18 @@ pub(super) mod job {
             }
         }
 
+        /// The same for a process another program of ours started (it may be in that program's Job as well).
+        pub fn adopt_pid(&self, pid: u32) -> bool {
+            unsafe {
+                let p = OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, 0, pid);
+                let ok = !p.is_null() && AssignProcessToJobObject(self.0 as HANDLE, p) != 0;
+                if !p.is_null() {
+                    CloseHandle(p);
+                }
+                ok
+            }
+        }
+
         pub fn terminate(&self) {
             unsafe {
                 TerminateJobObject(self.0 as HANDLE, 1);
@@ -365,6 +378,9 @@ pub(super) mod job {
             Some(Job)
         }
         pub fn adopt(&self, _: &std::process::Child) -> bool {
+            true
+        }
+        pub fn adopt_pid(&self, _: u32) -> bool {
             true
         }
         pub fn terminate(&self) {}

@@ -18,6 +18,8 @@
     "build": "tsc && vite build",
     "preview": "vite preview",
     "tauri": "tauri",
+    "helper": "bun install --cwd helper/claude --frozen-lockfile --omit=optional && bun run --cwd helper/claude build",
+    "release": "tauri build --config src-tauri/tauri.release.conf.json",
     "test": "vitest run"
   },
   "dependencies": {

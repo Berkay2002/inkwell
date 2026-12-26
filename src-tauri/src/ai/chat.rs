@@ -112,6 +112,8 @@ pub struct Status {
     pub error: Option<String>,
     /// The CLI's own version, when it reports one (Claude Code does).
     pub version: Option<String>,
+    /// What `error` is about, as in `ChatEvent::Error`.
+    pub hint: Option<&'static str>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -343,6 +345,7 @@ impl Assistant {
             models: Vec::new(),
             error: None,
             version: None,
+            hint: None,
         };
         let (client, _) = match self.ensure_server() {
             Ok(c) => c,

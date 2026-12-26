@@ -1,6 +1,6 @@
 import { type ReactNode, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { type Citation, PROVIDERS, PROVIDER_NAMES, type ProviderId } from "../../lib/ai";
-import { type Msg, pickOf, providerOf, readViewerSelection, useAi } from "../../lib/aiStore";
+import { type Msg, type StatusEntry, pickOf, providerOf, readViewerSelection, useAi } from "../../lib/aiStore";
 import type { DocState } from "../../store";
 import { isVerified } from "../../lib/activity";
 import { ActivityTrail } from "./ActivityTrail";
@@ -49,6 +49,9 @@ const GLYPHS = {
 export function Glyph({ name, size = 16, filled }: { name: keyof typeof GLYPHS; size?: number; filled?: boolean }) {
   return <Icon name={GLYPHS[name]} size={size} filled={filled} />;
 }
+
+/** Whether the assistant can be asked: installed, signed in, and nothing in the way of starting it. */
+export const isReady = (s: StatusEntry | undefined) => typeof s === "object" && s !== null && s.installed && s.loggedIn && !s.hint;
 
 const cap = (s: string) => s.charAt(0).toUpperCase() + s.slice(1);
 
@@ -186,6 +189,16 @@ function ProviderItems({ doc, after }: { doc: number; after?: () => void }) {
         {PROVIDER_NOTE[provider]}
         {hasMsgs ? " Switching starts a new chat." : ""}
       </p>
+      {provider === "claude" && (
+        <button
+          onClick={() => {
+            useAi.getState().openClaudeSettings(true);
+            after?.();
+          }}
+        >
+          Claude settings…
+        </button>
+      )}
     </>
   );
 }
@@ -255,7 +268,7 @@ export function CloseButton({ onClick }: { onClick?: () => void }) {
 export function Gate({ doc }: { doc: number }) {
   const provider = useAi((s) => providerOf(s, doc));
   const status = useAi((s) => s.statuses[provider] ?? null);
-  const claudePath = useAi((s) => s.claudePath);
+  const claudePath = useAi((s) => s.claude?.path ?? null);
   const name = PROVIDER_NAMES[provider];
   const other = PROVIDERS.find((p) => p !== provider)!;
   if (status === null || status === "loading")
@@ -271,7 +284,12 @@ export function Gate({ doc }: { doc: number }) {
         <div className="ax-card-mark">
           <ProviderMark provider={provider} size={22} />
         </div>
-        {!status.installed ? (
+        {status.hint === "helper" ? (
+          <>
+            <h3>The Claude Agent SDK can’t start</h3>
+            <p>{status.error}</p>
+          </>
+        ) : !status.installed ? (
           provider === "claude" ? (
             <>
               <h3>Claude Code isn’t installed</h3>
@@ -313,8 +331,9 @@ export function Gate({ doc }: { doc: number }) {
             </p>
           </>
         )}
-        {status.error && <p className="dim small">{status.error}</p>}
+        {status.error && !status.hint && <p className="dim small">{status.error}</p>}
         <div className="ax-row">
+          {status.hint === "helper" && <UseClaudeCode />}
           <button className="ax-btn primary" onClick={() => useAi.getState().refreshStatus(provider)}>
             Check again
           </button>
@@ -324,6 +343,15 @@ export function Gate({ doc }: { doc: number }) {
         </div>
       </div>
     </div>
+  );
+}
+
+/** Leaves the Agent SDK for Claude Code: the user's choice, never made for them. */
+function UseClaudeCode() {
+  return (
+    <button className="ax-btn" onClick={() => void useAi.getState().useClaudeSdk(false)}>
+      Use Claude Code instead
+    </button>
   );
 }
 
@@ -600,6 +628,7 @@ export function Answer({ doc, m, variant, isLast }: { doc: DocState; m: Msg; var
   // source numbers repeat from answer to answer: only the answer the mark came from lights its own
   const active = mark && mark.doc === doc.id && (mark.msg == null || mark.msg === m.id) ? mark.n : null;
   const provider = useAi((s) => providerOf(s, doc.id));
+  const sdk = useAi((s) => provider === "claude" && s.claude?.sdk);
 
   if (m.state === "error")
     return (
@@ -610,6 +639,7 @@ export function Answer({ doc, m, variant, isLast }: { doc: DocState; m: Msg; var
             Check {PROVIDER_NAMES[provider]} again
           </button>
         )}
+        {sdk && (m.hint === "helper" || m.hint === "dead") && <UseClaudeCode />}
       </div>
     );
 

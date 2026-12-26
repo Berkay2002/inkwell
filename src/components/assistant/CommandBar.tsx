@@ -2,7 +2,7 @@ import { type CSSProperties, type ReactNode, useEffect, useLayoutEffect, useRef,
 import { type Msg, providerOf, useAi } from "../../lib/aiStore";
 import { type DocState, useStore } from "../../store";
 import { Icon } from "../Icons";
-import { Answer, CloseButton, Composer, Consent, Gate, Glyph, MoreMenu, ProviderPicker, usePop } from "./parts";
+import { Answer, CloseButton, Composer, Consent, Gate, Glyph, MoreMenu, ProviderPicker, isReady, usePop } from "./parts";
 import { type BarAt, barStage, surfaceLeft, surfaceMaxH, surfaceWidth, useBar } from "./barView";
 
 // The command bar, after ChatGPT's companion composer: one rounded surface that is the composer at rest,
@@ -53,7 +53,7 @@ export function Bar({ doc }: { doc: DocState }) {
   const dispatch = useBar((s) => s.dispatch);
   const wrap = useRef<HTMLDivElement>(null);
   const fold = useRef<HTMLDivElement>(null);
-  const ready = typeof status === "object" && status !== null && status.installed && status.loggedIn;
+  const ready = isReady(status);
   const forced = pending || !ready;
   const hasChat = count > 0;
   const stage = barStage(view, { forced, hasChat, hasPast });

@@ -8,10 +8,15 @@ until a code-signing certificate is added (Tauri's `bundle.windows.certificateTh
 
 ```
 $env:LIBCLANG_PATH = '<LLVM>\bin'   # LLVM's bin folder (libclang)
-pnpm tauri build
+pnpm release
 ```
 
 Run it from the repo root. Output: `src-tauri/target/release/bundle/msi/Inkwell_<version>_x64_en-US.msi`.
+
+`pnpm release` is `pnpm tauri build` with the Claude Agent SDK's helper in it (`src-tauri/tauri.release.conf.json`), and needs
+bun 1.4.2. A plain `pnpm tauri build` makes an installer without the helper: Inkwell then says it is missing when
+"Claude Agent SDK" is chosen, and everything else works. The installer
+is 22.2 MiB without the helper and 60.5 MiB with it (measured 2026-12-26); the helper takes 83 MiB on disk.
 
 Before a release, run `node third_party/dependency-licenses.mjs` to regenerate `third_party/RUST-AND-NPM-DEPENDENCIES.txt`.
 
@@ -32,7 +37,8 @@ Before a release, run `node third_party/dependency-licenses.mjs` to regenerate `
 | Upgrade | A newer version removes the old one and installs in the same folder (MajorUpgrade, same-version reinstall allowed). An older MSI refuses with a message. User data and the desktop-shortcut choice survive. |
 | Start menu | `Inkwell` shortcut directly in Programs (no folder) |
 | Desktop shortcut | Off by default: `msiexec /i Inkwell.msi DESKTOPSHORTCUT=1`. An upgrade keeps the choice. |
-| Licences | `licenses\` under the install folder (LICENSE-AGPL-3.0.txt, THIRD-PARTY-NOTICES, RUST-AND-NPM-DEPENDENCIES, `mupdf\<lib>` licences, the fonts' OFL texts, pdfcraft MIT/Apache/NOTICE); the installer shows the AGPL as its licence page |
+| Claude Agent SDK helper | `inkwell-claude-helper.exe` next to `inkwell.exe`, a separate program ([ai-claude](ai-claude.md)); it only runs while "Claude Agent SDK" is chosen in the Claude settings |
+| Licences | `licenses\` under the install folder (LICENSE-AGPL-3.0.txt, THIRD-PARTY-NOTICES, RUST-AND-NPM-DEPENDENCIES, `mupdf\<lib>` licences, the fonts' OFL texts, Bun, pdfcraft MIT/Apache/NOTICE); the installer shows the AGPL as its licence page |
 | WebView2 | `embedBootstrapper`, silent: the 1.7 MB evergreen bootstrapper is inside the MSI and runs only when no WebView2 runtime is installed (never on Windows 11, which ships it). It needs the network at that moment; the rest of the install does not. The 130 MB offline installer is not worth it for an app that already needs Windows 11's runtime. |
 | Silent install | `msiexec /i Inkwell.msi /qn` (add `DESKTOPSHORTCUT=1`, `INSTALLDIR="D:\Apps\Inkwell"`) |
 | Uninstall | Settings > Apps, or `msiexec /x Inkwell.msi` |

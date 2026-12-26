@@ -78,8 +78,20 @@ Fluent UI System Icons
   Licensed under the MIT licence: licenses/fluent/LICENSE-MIT
   The interface icons in src/assets/icons/fluent/ are copied from @fluentui/svg-icons (see docs/icons.md).
 
-OpenAI and Claude marks
-  The two marks beside the assistant's provider names (src/components/assistant/providerMarks.tsx) are
-  the "openai" and "claude" icons of simple-icons 16.35.0 (https://simpleicons.org), dedicated to the
-  public domain under CC0 1.0. OpenAI and Claude are trademarks of their owners; the marks only say
-  which service answers and do not mean that the owners endorse Inkwell.
+OpenAI mark
+  The mark beside Codex in the assistant (src/components/assistant/providerMarks.tsx) is the "openai" icon of
+  simple-icons 16.35.0 (https://simpleicons.org), dedicated to the public domain under CC0 1.0. OpenAI is a
+  trademark of its owner; the mark only says which service answers and does not mean that OpenAI endorses Inkwell.
+
+Claude Agent SDK 0.3.358 (@anthropic-ai/claude-agent-sdk)
+  (c) Anthropic PBC. All rights reserved. Use is subject to the Legal Agreements outlined here:
+  https://code.claude.com/docs/en/legal-and-compliance.
+  Not open source, and not part of Inkwell's own program or source: it is compiled into inkwell-claude-helper.exe, a
+  separate program that Inkwell starts, and only while "Claude Agent SDK" is chosen in the Claude settings. The rest of
+  that program is helper/claude/index.ts in Inkwell's source. It holds no copy of Claude Code; it runs the one the
+  user installed. Claude and Claude Code are trademarks of Anthropic, which did not make and does not endorse Inkwell.
+
+Bun 1.4.2
+  MIT licence, with JavaScriptCore (LGPL-2) and other libraries: licenses/bun/LICENSE.md, which also says how to build
+  it with a changed JavaScriptCore. Source: https://github.com/oven-sh/bun (tag bun-v1.4.2). It is the runtime inside
+  inkwell-claude-helper.exe, unmodified.

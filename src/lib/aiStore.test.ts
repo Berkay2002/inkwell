@@ -24,7 +24,8 @@ vi.mock("./ai", () => ({
   aiToolDecision: vi.fn(() => Promise.resolve()),
   aiSetPermissions: vi.fn(() => Promise.resolve()),
   aiPickClaudePath: vi.fn((): Promise<string | null> => Promise.resolve("C:\\tools\\claude.exe")),
-  aiClaudePath: vi.fn((): Promise<string | null> => Promise.resolve(null)),
+  aiClaudeSetup: vi.fn(() => Promise.resolve({ path: null as string | null, sdk: false })),
+  aiClaudeUseSdk: vi.fn(() => Promise.resolve()),
   aiClearClaudePath: vi.fn(() => Promise.resolve()),
   loadSettings: () => ({
     provider: "codex",
@@ -72,7 +73,7 @@ beforeEach(() => {
     pending: null,
     mark: null,
     statuses: {},
-    claudePath: null,
+    claude: null,
     settings: { ...useAi.getState().settings, consent: false, claudeConsent: false, provider: "codex" },
   });
 });
@@ -378,12 +379,12 @@ describe("assistant store", () => {
 
     it("a picked claude is kept by Rust; the store only shows it and looks again", async () => {
       // Rust answers the re-check with the file it kept
-      vi.mocked(ai.aiClaudePath).mockResolvedValueOnce("C:\\tools\\claude.exe");
+      vi.mocked(ai.aiClaudeSetup).mockResolvedValueOnce({ path: "C:\\tools\\claude.exe", sdk: false });
       const err = await useAi.getState().pickClaudePath();
       await new Promise((r) => setTimeout(r, 0));
       expect(err).toBeNull();
       expect(ai.aiPickClaudePath).toHaveBeenCalledWith();
-      expect(useAi.getState().claudePath).toBe("C:\\tools\\claude.exe");
+      expect(useAi.getState().claude?.path).toBe("C:\\tools\\claude.exe");
       expect(ai.aiStatus).toHaveBeenCalledWith("claude");
       // nothing about the path goes to localStorage
       expect(JSON.stringify(vi.mocked(ai.saveSettings).mock.calls)).not.toContain("claude.exe");
@@ -393,16 +394,27 @@ describe("assistant store", () => {
       vi.mocked(ai.aiPickClaudePath).mockRejectedValueOnce("That file is not Claude Code.");
       const err = await useAi.getState().pickClaudePath();
       expect(err).toContain("not Claude Code");
-      expect(useAi.getState().claudePath).toBeNull();
+      expect(useAi.getState().claude?.path ?? null).toBeNull();
     });
 
     it("forgetting the file asks Rust to clear it and checks again", async () => {
-      useAi.setState({ claudePath: "C:\\tools\\claude.exe" });
+      useAi.setState({ claude: { path: "C:\\tools\\claude.exe", sdk: false } });
       useAi.getState().clearClaudePath();
       await new Promise((r) => setTimeout(r, 0));
       expect(ai.aiClearClaudePath).toHaveBeenCalledTimes(1);
-      expect(useAi.getState().claudePath).toBeNull();
+      expect(useAi.getState().claude?.path ?? null).toBeNull();
       expect(ai.aiStatus).toHaveBeenCalledWith("claude");
+    });
+
+    it("the other way to run Claude is Rust's to keep, and a failure to save it is said", async () => {
+      vi.mocked(ai.aiClaudeSetup).mockResolvedValueOnce({ path: null, sdk: true });
+      expect(await useAi.getState().useClaudeSdk(true)).toBeNull();
+      await new Promise((r) => setTimeout(r, 0));
+      expect(ai.aiClaudeUseSdk).toHaveBeenCalledWith(true);
+      expect(useAi.getState().claude?.sdk).toBe(true);
+      expect(ai.aiStatus).toHaveBeenCalledWith("claude");
+      vi.mocked(ai.aiClaudeUseSdk).mockRejectedValueOnce("The setting could not be saved: full");
+      expect(await useAi.getState().useClaudeSdk(false)).toContain("could not be saved");
     });
 
     it("a reset event empties the lead-in text before a tool call", () => {

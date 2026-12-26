@@ -12,6 +12,7 @@ import {
   type AiSettings,
   type AiStatus,
   type Citation,
+  type ClaudeSetup,
   type Prepared,
   type ProviderId,
   type Rect4,
@@ -109,8 +110,14 @@ interface AiStore {
   setSheet: (sheet: boolean) => void;
   /** Asks the provider's CLI again (default: the active document's provider). */
   refreshStatus: (provider?: ProviderId) => void;
-  /** The `claude` the user picked (kept by Rust, never sent from here); null while Inkwell finds it itself. */
-  claudePath: string | null;
+  /** The Claude settings (kept by Rust); null until they were read. */
+  claude: ClaudeSetup | null;
+  loadClaude: () => Promise<void>;
+  /** The "Claude settings" page is showing. */
+  claudeSettings: boolean;
+  openClaudeSettings: (open: boolean) => void;
+  /** Runs Claude through the Agent SDK, or directly. Resolves to why it could not be saved, or null. */
+  useClaudeSdk: (on: boolean) => Promise<string | null>;
   /** Opens the file dialog for `claude`. Resolves to why a file was refused, or null (chosen or closed). */
   pickClaudePath: () => Promise<string | null>;
   clearClaudePath: () => void;
@@ -327,7 +334,8 @@ export const useAi = create<AiStore>((set, get) => {
   return {
     open: false,
     statuses: {},
-    claudePath: null,
+    claude: null,
+    claudeSettings: false,
     settings: ai.loadSettings(),
     chats: {},
     selection: null,
@@ -361,15 +369,24 @@ export const useAi = create<AiStore>((set, get) => {
       ai.aiStatus(p).then(put, (e) =>
         put({ installed: true, loggedIn: false, account: null, plan: null, models: [], error: String(e) }),
       );
-      // which file was picked (Rust restored it at startup)
-      if (p === "claude") void ai.aiClaudePath().then((claudePath) => set({ claudePath }), () => {});
+      if (p === "claude") void get().loadClaude();
+    },
+
+    loadClaude: () => ai.aiClaudeSetup().then((claude) => set({ claude }), () => {}),
+    openClaudeSettings: (claudeSettings) => {
+      set({ claudeSettings });
+      if (claudeSettings) void get().loadClaude();
+    },
+    useClaudeSdk: async (on) => {
+      const error = await ai.aiClaudeUseSdk(on).then(() => null, String);
+      get().refreshStatus("claude");
+      return error;
     },
 
     pickClaudePath: async () => {
       try {
         const picked = await ai.aiPickClaudePath();
         if (picked) {
-          set({ claudePath: picked });
           get().refreshStatus("claude");
         }
         return null;
@@ -378,7 +395,6 @@ export const useAi = create<AiStore>((set, get) => {
       }
     },
     clearClaudePath: () => {
-      set({ claudePath: null });
       void ai.aiClearClaudePath().then(() => get().refreshStatus("claude"), () => {});
     },
 

@@ -10,7 +10,8 @@
 //   limit         the turn fails with a rate limit
 //   tools=<json>  before answering, calls Inkwell's MCP tools listed as
 //                 [{"tool": "test_edit", "arguments": {...}}] through the server in --mcp-config
-//                 (a step {"noauth": true} sends a request without the bearer token instead)
+//                 (a step {"noauth": true} sends a request without the bearer token instead; a step
+//                 {"ask": "Bash"} asks the Agent SDK whether that tool may run)
 // FAKE_CLAUDE_LOG=<file>: appends one JSON line per start (arguments, the environment's names);
 // <file>.trace gets one line per message in/out and every crash, for failing tests.
 import fs from "node:fs";
@@ -76,14 +77,21 @@ let interrupted = false;
 let turns = 0;
 let toolIds = 0;
 let mcpReady = false;
+let answered = () => {};
 
 readline.createInterface({ input: process.stdin }).on("line", (line) => {
   if (!line.trim()) return;
   const m = JSON.parse(line);
   trace(`in ${m.type}/${m.request?.subtype ?? ""}`);
+  if (m.type === "control_response") {
+    log(`permission: ${JSON.stringify(m.response?.response)}`);
+    answered();
+    return;
+  }
   if (m.type === "control_request") {
     const sub = m.request?.subtype;
     if (sub === "initialize") {
+      if (m.request.systemPrompt) log(`title: ${m.request.title} system prompt: ${m.request.systemPrompt}`);
       out({
         type: "control_response",
         response: {
@@ -175,6 +183,12 @@ async function runTurn(prompt) {
   let toolText = "";
   for (const step of script ?? []) {
     if (step.delay) await sleep(step.delay);
+    if (step.ask) {
+      const done = new Promise((r) => (answered = r));
+      out({ type: "control_request", request_id: `ask-${n}`, request: { subtype: "can_use_tool", tool_name: step.ask, input: {}, tool_use_id: "t" } });
+      await done;
+      continue;
+    }
     if (!mcpReady) {
       await mcp("initialize", { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "claude-code", version: "9.9.9" } });
       const list = await mcp("tools/list", {});

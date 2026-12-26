@@ -1402,7 +1402,8 @@ pub fn run() {
             ai::ai_tool_decision,
             ai::ai_set_permissions,
             ai::ai_pick_claude_path,
-            ai::ai_claude_path,
+            ai::ai_claude_setup,
+            ai::ai_claude_use_sdk,
             ai::ai_clear_claude_path,
             ai::ai_close,
             ai::connect::app::connect_state,
@@ -1423,7 +1424,7 @@ pub fn run() {
                 app.state::<Paths>().learn_recents(&json);
             }
             app.manage(Arc::new(tools::paths::ToolPaths::load(app.handle())));
-            ai::restore_claude_path(app.handle(), &app.state::<Arc<ai::Hub>>());
+            ai::restore_claude(app.handle(), &app.state::<Arc<ai::Hub>>());
             ai::connect::app::start(app.handle())?;
             batch::app::sweep_at_startup(app.handle());
             // A quit while a catalog was being built can have left a saved redaction's file to forget.

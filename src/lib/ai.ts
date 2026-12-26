@@ -25,6 +25,8 @@ export interface AiStatus {
   error: string | null;
   /** The CLI's own version, when it said. */
   version?: string | null;
+  /** What `error` is about, as in the chat's `error` event. */
+  hint?: string | null;
 }
 
 export interface Prepared {
@@ -128,8 +130,15 @@ export const aiStatus = (provider: ProviderId) => invoke<AiStatus>("ai_status", 
 export const aiPrepare = (doc: number, provider: ProviderId) => invoke<Prepared>("ai_prepare", { doc, provider });
 /** Native file dialog for `claude`; Rust vets the file and keeps it. Resolves to the path, or null when closed. */
 export const aiPickClaudePath = () => invoke<string | null>("ai_pick_claude_path");
-/** The file picked earlier (null: Inkwell finds `claude` itself). */
-export const aiClaudePath = () => invoke<string | null>("ai_claude_path");
+/** The Claude settings, kept by Rust. */
+export interface ClaudeSetup {
+  /** The `claude` picked earlier (null: Inkwell finds it itself). */
+  path: string | null;
+  /** Through the Claude Agent SDK instead of directly. */
+  sdk: boolean;
+}
+export const aiClaudeSetup = () => invoke<ClaudeSetup>("ai_claude_setup");
+export const aiClaudeUseSdk = (on: boolean) => invoke<void>("ai_claude_use_sdk", { on });
 export const aiClearClaudePath = () => invoke<void>("ai_clear_claude_path");
 export const aiCancel = (doc: number) => invoke<void>("ai_cancel", { doc });
 export const aiClose = (doc: number) => invoke<void>("ai_close", { doc });

@@ -67,6 +67,7 @@ Check ($p.ExitCode -eq 0) 'install succeeded'
 
 $dir = (Get-ItemProperty "$hive\SOFTWARE\Inkwell" -ErrorAction SilentlyContinue).InstallDir
 Check ($dir -and (Test-Path "$dir\inkwell.exe")) "app installed ($dir)"
+Check (Test-Path "$dir\inkwell-claude-helper.exe") 'Claude Agent SDK helper installed (pnpm release)'
 Check (Test-Path "$dir\pdf-document.ico") 'PDF document icon installed'
 Check (Test-Path "$dir\licenses\THIRD-PARTY-NOTICES.txt") 'licence notices installed'
 Check (Test-Path "$startMenu\Inkwell.lnk") 'Start-menu shortcut'

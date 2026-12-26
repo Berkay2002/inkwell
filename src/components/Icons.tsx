@@ -6,7 +6,7 @@ import manifest from "../assets/icons/manifest.json";
  *                               shapes on a 16, 20 or 24 px grid, a Regular and a Filled drawing for each.
  * - src/assets/icons/inkwell/   our own, for the PDF-specific tools Fluent has no good glyph for: generated in the
  *                               Fluent style (scripts/icons-gen) and traced to one filled path on the 20 px grid.
- * The app mark (ink drop, Chrome.tsx) and the assistant's provider mark are brand marks and stay outside this set.
+ * The app mark (ink drop, Chrome.tsx) and the assistant's OpenAI mark are brand marks and stay outside this set.
  * `name` is ours; src/assets/icons/manifest.json says which glyph it is.
  */
 export type IconName = keyof typeof manifest.fluent | keyof typeof manifest.inkwell;

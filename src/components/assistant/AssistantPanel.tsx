@@ -16,6 +16,7 @@ import {
   NoText,
   ProviderPicker,
   type Variant,
+  isReady,
   useViewerSelection,
 } from "./parts";
 import { ProviderMark } from "./providerMarks";
@@ -78,7 +79,7 @@ function Content({ doc, variant, onSend, summary = false }: { doc: DocState; var
   const status = useAi((s) => s.statuses[providerOf(s, doc.id)]);
   const pending = useAi((s) => s.pending?.doc === doc.id);
   const hasMsgs = useAi((s) => (s.chats[doc.id]?.messages.length ?? 0) > 0);
-  const ready = typeof status === "object" && status !== null && status.installed && status.loggedIn;
+  const ready = isReady(status);
   return (
     <>
       {pending ? (

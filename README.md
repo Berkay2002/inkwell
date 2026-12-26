@@ -47,7 +47,7 @@ Prerequisites:
 
 - Windows 10/11 x64
 - Rust stable 1.85+ with the MSVC target (`rustup default stable-x86_64-pc-windows-msvc`); the crate uses edition 2024
-- Node 22+ and pnpm 10 (`corepack enable`)
+- Node 22+ and pnpm 10 (`corepack enable`); bun 1.4.2 for the installer's Claude Agent SDK helper
 - VS Build Tools 2022 with the C++ workload and a Windows SDK (MuPDF builds with msbuild)
 - LLVM/clang for bindgen in `vendor/mupdf-sys`: `winget install LLVM.LLVM`, then `$env:LIBCLANG_PATH = 'C:\Program Files\LLVM\bin'`
 - WebView2 runtime (ships with Windows 11)
@@ -61,7 +61,7 @@ From the repo root:
 pnpm install
 pnpm tauri dev                # dev
 pnpm tauri build --no-bundle  # src-tauri\target\release\inkwell.exe
-pnpm tauri build              # MSI, see docs/installer.md
+pnpm release                  # MSI, needs bun, see docs/installer.md
 pnpm test                     # UI unit tests (vitest)
 pnpm build                    # type-check (tsc) and bundle the UI
 ```

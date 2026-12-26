@@ -45,7 +45,13 @@ fn rig_with(mode: &str, idle: Duration, extra_env: &[(&str, &str)]) -> Rig {
     extra.extend_from_slice(extra_env);
     let launch = Launch { program: "node".into(), args: vec![script().to_string(), mode.to_string()] };
     let tools = Arc::new(RwLock::new(tools::builtin()));
-    Rig { p: ClaudeProvider::with_launch(tools, launch, env_with(&extra), idle), log }
+    let mut p = ClaudeProvider::with_launch(tools, launch, env_with(&extra), idle);
+    // INKWELL_CLAUDE_HELPER=<the built helper> runs every test here through the Agent SDK
+    if let Some(helper) = std::env::var_os("INKWELL_CLAUDE_HELPER") {
+        Arc::get_mut(&mut p).unwrap().helper_exe = helper.into();
+        p.use_sdk(true);
+    }
+    Rig { p, log }
 }
 
 fn rig(mode: &str) -> Rig {
@@ -78,7 +84,7 @@ impl Rig {
     }
 
     fn pid(&self) -> Option<u32> {
-        self.p.session(DOC).state.lock().unwrap().running.as_ref().map(|r| r.proc.pid)
+        self.p.session(DOC).state.lock().unwrap().running.as_ref().map(|r| r.proc.pid())
     }
 
     fn alive(&self) -> bool {
@@ -465,7 +471,11 @@ fn the_child_has_no_tools_of_its_own_no_settings_and_no_credentials_on_its_comma
     assert_eq!(after(&a, "--allowedTools").as_deref(), Some("mcp__inkwell__*"));
     assert!(a.contains(&"--disable-slash-commands".to_string()));
     assert!(!a.contains(&"--bare".to_string()), "never --bare");
-    assert!(after(&a, "--system-prompt").unwrap().contains("Do not narrate your tool use"));
+    // the Agent SDK sends it over the pipe
+    let system = after(&a, "--system-prompt").unwrap_or_else(|| r.stderr());
+    assert!(system.contains("Do not narrate your tool use"), "{system}");
+    // without a title of ours a second request, with the excerpts in it, asks the model for one
+    assert!(!helper_only() || system.contains("title: Inkwell "), "{system}");
     let cfg = after(&a, "--mcp-config").unwrap();
     assert!(std::path::Path::new(&cfg).is_absolute() && cfg.ends_with("mcp.json"), "{cfg}");
     // the bearer token is in the private file, never in an argument
@@ -829,6 +839,197 @@ fn a_slow_apply_outlives_the_silence_watchdog() {
     assert_eq!(edits.load(Ordering::SeqCst), 1);
 }
 
+// ---- through the Agent SDK helper ---------------------------------------------------------------------
+// With INKWELL_CLAUDE_HELPER set, every test above runs through it; these are about the helper alone.
+
+fn helper_only() -> bool {
+    std::env::var_os("INKWELL_CLAUDE_HELPER").is_some()
+}
+
+#[test]
+fn the_helper_denies_every_tool_but_inkwells() {
+    if !helper_only() {
+        return;
+    }
+    let r = rig(r#"tools=[{"ask":"Bash"},{"ask":"mcp__other__x"}]"#);
+    done(&r.run(ask_req("go"), contract()));
+    let err = r.stderr();
+    assert_eq!(err.matches(r#"permission: {"behavior":"deny""#).count(), 2, "{err}");
+    assert!(!err.contains(r#""behavior":"allow""#), "{err}");
+}
+
+#[test]
+fn a_missing_helper_is_said_and_nothing_is_switched_silently() {
+    let mut r = rig("ok");
+    Arc::get_mut(&mut r.p).unwrap().helper_exe = "no-such-folder/helper.exe".into();
+    r.p.use_sdk(true);
+    let st = r.p.status();
+    assert!(st.logged_in && st.hint == Some("helper"), "{st:?}");
+    let ev = r.run(ask_req("one?"), contract());
+    assert!(matches!(ev.last(), Some(ChatEvent::Error { message, hint }) if hint.as_deref() == Some("helper") && message.contains("missing")), "{ev:?}");
+    assert!(r.chats().is_empty() && r.p.uses_sdk());
+    // the user takes the other way: the same document, at once
+    r.p.use_sdk(false);
+    done(&r.run(ask_req("one?"), contract()));
+}
+
+/// `node` without a script reads its input for ever and says nothing: a helper that starts and hangs.
+#[test]
+fn a_helper_that_never_answers_is_given_up_and_ended() {
+    let mut r = rig("ok");
+    let name = if cfg!(windows) { "node.exe" } else { "node" };
+    let node = std::env::split_paths(&std::env::var_os("PATH").unwrap()).map(|d| d.join(name)).find(|p| p.is_file()).unwrap();
+    let p = Arc::get_mut(&mut r.p).unwrap();
+    (p.helper_exe, p.start_limit) = (node, Duration::from_millis(500));
+    r.p.use_sdk(true);
+    let ev = r.run(ask_req("one?"), contract());
+    assert!(matches!(ev.last(), Some(ChatEvent::Error { message, hint }) if hint.as_deref() == Some("helper") && message.contains("in time")), "{ev:?}");
+    assert!(wait_for(|| r.p.helper.lock().unwrap().as_ref().is_some_and(|h| !h.proc.is_alive())), "the helper is ended");
+    r.p.use_sdk(false);
+    done(&r.run(ask_req("one?"), contract()));
+}
+
+#[test]
+fn the_other_way_goes_on_with_the_same_conversation() {
+    if !helper_only() {
+        return;
+    }
+    let r = rig("ok");
+    done(&r.run(ask_req("one?"), contract()));
+    for sdk in [false, true] {
+        r.p.use_sdk(sdk);
+        done(&r.run(ask_req("and?"), contract()));
+        let last = r.chats().pop().unwrap();
+        assert_eq!(after(&args_of(&last), "--resume").as_deref(), Some(SESSION));
+        assert_eq!(last["env"].as_array().unwrap().iter().any(|e| e == "CLAUDE_AGENT_SDK_VERSION"), sdk);
+    }
+    assert_eq!(r.chats().len(), 3);
+}
+
+#[cfg(windows)]
+#[link(name = "ntdll")]
+unsafe extern "system" {
+    fn NtSuspendProcess(process: std::os::windows::io::RawHandle) -> i32;
+}
+
+/// The helper stands still in the middle of an answer. Stop ends that one `claude` at once and Inkwell goes on;
+/// the helper itself is ended when it does not notice, and the other document's chat continues where it was.
+#[cfg(windows)]
+#[test]
+fn a_helper_that_stops_answering_is_ended_and_the_other_chat_goes_on() {
+    use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_SUSPEND_RESUME};
+    if !helper_only() {
+        return;
+    }
+    let r = rig("slow");
+    r.p.set_interrupt_grace(Duration::from_millis(400));
+    let ask_other = || {
+        let (tx, rx) = mpsc::channel();
+        let sink: Sink = Arc::new(move |e| {
+            let _ = tx.send(e);
+        });
+        r.p.clone().ask(DOC + 1, ask_req("other?"), Box::new(|| Ok(contract())), Arc::new(FakeHost), sink).unwrap();
+        first_delta(&rx);
+        r.p.cancel(DOC + 1);
+        finish(&rx);
+        r.p.session(DOC + 1).state.lock().unwrap().running.as_ref().unwrap().proc.pid()
+    };
+    let other = ask_other();
+    let rx = r.start(ask_req("write a lot"), contract());
+    first_delta(&rx);
+    let (claude, helper) = (r.pid().unwrap(), helper_pid(&r));
+    unsafe {
+        let h = OpenProcess(PROCESS_SUSPEND_RESUME, 0, helper);
+        assert_eq!(NtSuspendProcess(h as _), 0);
+        windows_sys::Win32::Foundation::CloseHandle(h);
+    }
+    r.p.cancel(DOC);
+    assert!(matches!(finish(&rx).last(), Some(ChatEvent::Cancelled)));
+    assert!(running(helper), "the helper has not been given up yet");
+    assert!(wait_for(|| !running(claude)), "the stopped question's claude is gone without it");
+    assert!(wait_for(|| !running(helper) && !running(other)), "then the helper");
+    assert_ne!(ask_other(), other);
+    assert_eq!(after(&args_of(r.chats().last().unwrap()), "--resume").as_deref(), Some(SESSION));
+}
+
+#[cfg(windows)]
+fn helper_pid(r: &Rig) -> u32 {
+    r.p.helper.lock().unwrap().as_ref().unwrap().proc.pid
+}
+
+#[cfg(windows)]
+#[test]
+fn one_helper_serves_every_document_and_closing_one_leaves_the_other() {
+    if !helper_only() {
+        return;
+    }
+    let r = rig("ok");
+    done(&r.run(ask_req("one?"), contract()));
+    let other = |q: &str| {
+        let (tx, rx) = mpsc::channel();
+        let sink: Sink = Arc::new(move |e| {
+            let _ = tx.send(e);
+        });
+        r.p.clone().ask(DOC + 1, ask_req(q), Box::new(|| Ok(contract())), Arc::new(FakeHost), sink).unwrap();
+        done(&finish(&rx));
+        r.p.session(DOC + 1).state.lock().unwrap().running.as_ref().unwrap().proc.pid()
+    };
+    let helper = helper_pid;
+    let (first, second, h) = (r.pid().unwrap(), other("two?"), helper(&r));
+    assert!(first != second && first != h && first != 0);
+    r.p.close_doc(DOC);
+    assert!(wait_for(|| !running(first)), "the closed document's claude is gone");
+    assert_eq!(other("three?"), second, "the other conversation goes on");
+    assert_eq!(helper(&r), h);
+    // what happens to the Job object when Inkwell dies
+    r.p.helper.lock().unwrap().as_ref().unwrap().proc.kill();
+    assert!(wait_for(|| !running(second) && !running(h)), "nothing outlives the helper");
+    // and the next question starts everything again
+    assert_ne!(other("four?"), second);
+    assert_ne!(helper(&r), h);
+}
+
+#[cfg(windows)]
+fn running(pid: u32) -> bool {
+    let out = std::process::Command::new("tasklist").args(["/fi", &format!("pid eq {pid}"), "/nh"]).output().unwrap();
+    String::from_utf8_lossy(&out.stdout).contains(&format!(" {pid} "))
+}
+
+/// The SDK has code that copies the login file (its `sessionStore`). Here nobody can open that file, and a
+/// conversation, a resumed one and the status work all the same.
+#[cfg(windows)]
+#[test]
+fn the_helper_never_opens_the_login_file_and_adds_only_the_sdks_own_variables() {
+    use std::os::windows::fs::OpenOptionsExt;
+    if !helper_only() {
+        return;
+    }
+    let home = std::env::temp_dir().join(format!("inkwell-decoy-home-{}", std::process::id()));
+    std::fs::create_dir_all(home.join(".claude")).unwrap();
+    let login = home.join(".claude").join(".credentials.json");
+    std::fs::write(&login, "decoy").unwrap();
+    let locked = std::fs::OpenOptions::new().read(true).share_mode(0).open(&login).unwrap();
+    assert!(std::fs::read(&login).is_err(), "nobody else can open it now");
+    let h = home.to_str().unwrap();
+    let r = rig_with("ok", Duration::from_secs(15), &[("USERPROFILE", h), ("HOME", h)]);
+    assert!(!r.p.status().models.is_empty());
+    done(&r.run(ask_req("one?"), contract()));
+    let mut again = ask_req("two?");
+    again.model = Some("sonnet".into());
+    done(&r.run(again, contract()));
+    assert_eq!(after(&args_of(&r.chats()[1]), "--resume").as_deref(), Some(SESSION));
+    drop(locked);
+
+    let ours: HashSet<String> = r.p.env_for_child().into_iter().map(|(k, _)| k.to_uppercase()).collect();
+    let names = |v: &Value| -> Vec<String> { v["env"].as_array().unwrap().iter().map(|e| e.as_str().unwrap().to_uppercase()).collect() };
+    let mut added: Vec<String> = names(&r.chats()[0]).into_iter().filter(|k| !ours.contains(k)).collect();
+    added.sort();
+    // who is calling, twice; no crash reports; and that the SDK reads the session's state
+    let sdk = ["BUN_ENABLE_CRASH_REPORTING", "CLAUDE_AGENT_SDK_VERSION", "CLAUDE_CODE_ENTRYPOINT", "CLAUDE_CODE_SDK_READS_SESSION_STATE"];
+    assert_eq!(added, sdk);
+    let _ = std::fs::remove_dir_all(&home);
+}
+
 // ---- the tool server on its own ----------------------------------------------------------------------
 
 fn http(port: u16, method: &str, path: &str, headers: &[(&str, &str)], body: &str) -> (u16, String) {
@@ -986,4 +1187,21 @@ fn live_with_the_installed_claude() {
     assert!(matches!(ev.last(), Some(ChatEvent::Cancelled)), "{:?}", ev.last());
     eprintln!("cancel: child pid {pid:?} alive afterwards: {}", r.alive());
     r.p.close_doc(DOC);
+}
+
+/// One conversation, first directly and then through the Agent SDK's helper: both on the user's plan, and the second
+/// still knows the first. INKWELL_CLAUDE_HELPER names the helper.
+#[test]
+#[ignore = "uses the installed Claude Code and the user's plan"]
+fn live_both_ways_in_one_conversation() {
+    let mut p = ClaudeProvider::new(Arc::new(RwLock::new(tools::builtin())));
+    Arc::get_mut(&mut p).unwrap().helper_exe = std::env::var_os("INKWELL_CLAUDE_HELPER").expect("the helper").into();
+    let r = Rig { p, log: log_file("live") };
+    for (sdk, q) in [(false, "When must the supplier deliver the goods?"), (true, "What did I ask you just before this?")] {
+        r.p.use_sdk(sdk);
+        let st = r.p.status();
+        let ev = r.run(AskRequest { model: Some("haiku".into()), effort: Some("medium".into()), ..ask_req(q) }, contract());
+        let ChatEvent::Done { answer, first_token_ms, .. } = done(&ev) else { unreachable!() };
+        eprintln!("sdk {sdk}: plan {:?}, first word {first_token_ms:?} ms: {answer}", st.plan);
+    }
 }

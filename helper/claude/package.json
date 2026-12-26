@@ -1,0 +1,11 @@
+{
+  "name": "inkwell-claude-helper",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "bun build --compile --minify --target=bun-windows-x64 --no-compile-autoload-dotenv --no-compile-autoload-bunfig --windows-hide-console index.ts --outfile dist/inkwell-claude-helper.exe"
+  },
+  "dependencies": {
+    "@anthropic-ai/claude-agent-sdk": "0.3.358"
+  }
+}
