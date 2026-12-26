@@ -510,7 +510,7 @@ impl ClaudeProvider {
                 cancel: &sess.cancel,
                 closed: &sess.closed,
                 approval_ms: approval_ms.load(Ordering::SeqCst),
-                unchanged: None,
+                still: None,
             };
             let ctx = CallCtx { name: &turn.req.name, selection: turn.req.selection.as_ref(), text: &turn.text, host: &*turn.host };
             let out = gate::run_call(&g, &call_id, name, &args, &ctx, &mut page, &turn.sink);

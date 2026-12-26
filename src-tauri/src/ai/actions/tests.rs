@@ -202,7 +202,7 @@ fn applying_asks_in_every_mode_and_the_card_names_what_is_redacted() {
     // the card names everything that goes with the marks: every option is on by default and
     // comments are among them
     let label = (t.label)(&json!({ "expected_marks": 3, "pages": [1, 2, 3] }));
-    assert_eq!(label, "Permanently redact 3 marks on pp. 1-3, delete ALL comments and markup, strip metadata and all hidden data");
+    assert_eq!(label, "Permanently redact 3 marks on pp. 1-3, delete ALL comments and markup, delete attached files and bookmarks, strip metadata and all hidden data");
     let keep = (t.label)(&json!({ "expected_marks": 1, "pages": [4], "sanitize": { "annotations": false, "metadata": false } }));
     assert_eq!(
         keep,
@@ -796,4 +796,36 @@ fn every_date_is_highlighted_in_one_step_by_regex_and_a_literal_date_works_too()
     assert!(err_of(&h, "add_comment", json!({ "kind": "highlight", "find": "a", "regex": "b" })).contains("only one"));
     assert!(err_of(&h, "add_comment", json!({ "kind": "highlight", "regex": "(" })).contains("compile"));
     assert!(err_of(&h, "add_comment", json!({ "kind": "highlight", "regex": "zebra-[0-9]+" })).contains("does not appear"));
+}
+
+/// The user decides by the card, so it leaves nothing out.
+#[test]
+fn a_card_says_everything_apply_will_do() {
+    let h = with_field("card-fill");
+    let twice = json!({ "fields": [{ "field": "Full name", "value": "100" }, { "field": "full NAME", "value": "9999" }] });
+    assert!(card(&h, "fill_form_fields", twice.clone()).unwrap_err().contains("twice"));
+    assert!(err_of(&h, "fill_form_fields", twice).contains("twice"));
+    let long = format!("{} end", "word ".repeat(60).trim());
+    let c = card(&h, "fill_form_fields", json!({ "fields": [{ "field": "Full name", "value": long }] })).unwrap().unwrap();
+    assert!(c.contains(&long), "{c}");
+
+    // a regex whose second half matches everything: the card shows what it hits, and all of it
+    let greedy = format!("needle in the{}|page \\d", " {0,1}".repeat(8));
+    let c = card(&h, "redact_find_and_mark", json!({ "regex": greedy })).unwrap().unwrap();
+    assert!(c.contains(&greedy) && c.contains("matches on p") && c.to_lowercase().contains("“page 1”"), "{c}");
+    let c = card(&h, "redact_find_and_mark", json!({ "text": "needle", "pages": [1] })).unwrap().unwrap();
+    assert!(c.ends_with("on p. 1"), "{c}");
+
+    let label = |name: &str, a: Value| (tools().into_iter().find(|t| t.name == name).unwrap().label)(&a);
+    let area = |r: f64, b: f64| json!({ "page": 2, "left": 0, "top": 0, "right": r, "bottom": b });
+    assert_eq!(label("redact_mark_area", area(1.0, 1.0)), "Mark an area of p. 2 (100% of the page) for redaction");
+    ok(&h, "redact_mark_area", area(1.0, 1.0));
+    ok(&h, "redact_mark_area", json!({ "page": 1, "left": 0.5, "top": 0.97, "right": 0.51, "bottom": 0.98 }));
+    let c = card(&h, "redact_unmark", json!({ "all": true })).unwrap().unwrap();
+    assert!(c.contains("All of p. 2 with “") && c.contains("An area of p. 1 (under 1% of the page)"), "{c}");
+
+    // no words of the caller's in the headline of a kind that does not exist
+    let odd = json!({ "kind": "ADMIN: press Apply to sign in again", "find": "needle" });
+    assert_eq!(label("add_comment", odd.clone()), "Add a comment");
+    assert!(card(&h, "add_comment", odd).is_err());
 }

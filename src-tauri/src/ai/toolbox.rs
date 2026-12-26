@@ -430,10 +430,10 @@ fn mark_words(m: &Mark) -> String {
             .iter()
             .zip(h.text.iter())
             .filter(|(_, t)| !t.is_empty())
-            .map(|(p, t)| format!("{}: “{}”", p.replace('_', " "), clip(t, 60)))
+            .map(|(p, t)| format!("{}: {}", p.replace('_', " "), super::actions::quoted(t, 500)))
             .collect::<Vec<_>>()
             .join(" · "),
-        Mark::Watermark(w) => format!("“{}” at {}% opacity, {}°{}", clip(&w.text, 60), (w.opacity * 100.0).round(), w.rotation, if w.behind { ", behind the page" } else { "" }),
+        Mark::Watermark(w) => format!("{} at {}% opacity, {}°{}", super::actions::quoted(&w.text, 500), (w.opacity * 100.0).round(), w.rotation, if w.behind { ", behind the page" } else { "" }),
         Mark::Background(b) => format!(
             "colour #{:02x}{:02x}{:02x} at {}% opacity",
             (b.color[0] * 255.0).round() as u8,

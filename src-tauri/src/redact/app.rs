@@ -178,6 +178,11 @@ pub fn list_marks(eng: &Engine, doc: DocId) -> Result<Vec<MarkDto>> {
     eng.read_custom(doc, mark_dtos)
 }
 
+/// What each pending mark really takes away, for a card the user decides by.
+pub fn covered(eng: &Engine, doc: DocId) -> Result<Vec<super::Covered>> {
+    eng.read_custom(doc, |d| super::covered(d).map_err(err))
+}
+
 /// A fingerprint of what is marked: which marks, where and what text. Two lists with the same
 /// digest are the same redaction; the assistant hands it back to apply exactly what was reviewed.
 pub fn marks_digest(marks: &[MarkDto]) -> String {

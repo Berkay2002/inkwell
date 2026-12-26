@@ -38,8 +38,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 const CONFIG: &str = "connect.json";
 /// Port and token of the listener, there only while it listens.
 const ENDPOINT: &str = "connect-endpoint.json";
-/// A call is answered within this time even when the user has not decided yet: Codex gives up on a tool
-/// call after 60 s.
+/// A call is answered within this time even when the user has not decided yet: a client may give up on a tool
+/// call after a minute (docs/connect.md has what was measured).
 const ANSWER: Duration = Duration::from_secs(45);
 /// How long a card or a consent question may wait for the user (the assistant's own limit).
 const DECISION: Duration = Duration::from_secs(240);
@@ -53,6 +53,9 @@ const REFUSED: &str = "The user did not allow this app to read that document. Do
                        this app in Inkwell and connect again if they change their mind.";
 const GONE: &str = "That document is not available to this app: it was closed, or it was never allowed. Call list_documents.";
 const DISCONNECTED: &str = "The user disconnected this app in Inkwell. Do not try again.";
+
+const READ_ONLY: &str = "The user lets this app read only, so nothing was changed. Tell them: they can choose \"Ask before each \
+                         change\" for this app in Inkwell: Home, the gear, Use Inkwell from other apps.";
 
 /// Who may do what in an app's name. There is no level that skips the Apply / Reject card.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -173,8 +176,8 @@ pub struct Connect {
     apps: Mutex<BTreeMap<u64, Arc<App>>>,
     /// The document in front and the page in view, as the window last said.
     view: Mutex<Option<(DocId, u32)>>,
-    /// Held by the change that waits for the user or runs: the next one is checked against what it left.
-    changing: Mutex<()>,
+    /// Held, per document, by the change that waits for the user or runs: the next one is checked against what it left.
+    changing: Mutex<HashMap<DocId, Arc<Mutex<()>>>>,
 }
 
 impl Connect {
@@ -198,7 +201,7 @@ impl Connect {
             error: Mutex::new(None),
             apps: Mutex::new(BTreeMap::new()),
             view: Mutex::new(None),
-            changing: Mutex::new(()),
+            changing: Mutex::default(),
         }
     }
 
@@ -315,6 +318,12 @@ impl Connect {
     pub fn set_level(&self, app: u64, level: Level) {
         if let Some(a) = self.app(app) {
             *a.level.lock().unwrap() = level;
+            if level == Level::ReadOnly {
+                // what waits for Apply is refused with it
+                for (_, tx) in a.approvals.lock().unwrap().drain() {
+                    let _ = tx.send(false);
+                }
+            }
             (self.emit)(Event::Changed);
         }
     }
@@ -328,6 +337,7 @@ impl Connect {
 
     /// The document was closed, so nobody has it any more.
     pub fn close_doc(&self, doc: DocId) {
+        self.changing.lock().unwrap().remove(&doc);
         let mut any = false;
         for a in self.apps.lock().unwrap().values() {
             a.refused.lock().unwrap().remove(&doc);
@@ -451,10 +461,7 @@ impl Connect {
                     return refusal(&format!("Inkwell has no tool \"{name}\" for other apps."));
                 };
                 if tool.class != Class::Read && *app.level.lock().unwrap() == Level::ReadOnly {
-                    return refusal(
-                        "The user lets this app read only, so nothing was changed. Tell them: they can choose \"Ask before each \
-                         change\" for this app in Inkwell: Home, the gear, Use Inkwell from other apps.",
-                    );
+                    return refusal(READ_ONLY);
                 }
                 let key = args.clone();
                 let id = args.as_object_mut().and_then(|a| a.remove("document"));
@@ -632,11 +639,31 @@ impl Connect {
         let path = self.eng.doc_entry(doc).map_err(|_| GONE)?.path();
         let name = file_name(&path);
         let out = (|| {
-            let _one = (tool.class != Class::Read).then(|| self.changing.lock().unwrap_or_else(|e| e.into_inner()));
+            let changes = tool.class != Class::Read;
+            let turn = changes.then(|| self.changing.lock().unwrap().entry(doc).or_default().clone());
+            let _turn = turn.as_ref().map(|t| t.lock().unwrap_or_else(|e| e.into_inner()));
+            let reads_only = || *app.level.lock().unwrap() == Level::ReadOnly;
+            // it may have waited here for minutes
+            if changes && reads_only() {
+                return Err(READ_ONLY.into());
+            }
+            if changes && app.left.load(Ordering::SeqCst) {
+                return Err("The app has gone.".into());
+            }
             // the text as it is now, not as an earlier call saw it
             let text = text_for(&self.eng, &self.hub, doc)?;
             let host = (self.host)(doc, &app.name);
-            let unchanged = || self.eng.doc_entry(doc).is_ok_and(|e| e.generation() == text.rev);
+            let still = || {
+                if reads_only() {
+                    return Err(READ_ONLY.into());
+                }
+                // after an edit that is running now, not beside it
+                let _ = self.eng.read_custom(doc, |_| Ok(()));
+                match self.eng.doc_entry(doc) {
+                    Ok(e) if e.generation() == text.rev => Ok(()),
+                    _ => Err("The document changed while the question was on screen, so nothing was done. Read it again and ask again.".into()),
+                }
+            };
             let ctx = CallCtx { name: &name, selection: None, text: &text, host: &*host };
             let g = Gate {
                 tools: &self.hub.codex().tool_registry(),
@@ -645,7 +672,7 @@ impl Connect {
                 cancel: &app.ended,
                 closed: &grant.closed,
                 approval_ms: self.decision.as_millis() as u64,
-                unchanged: Some(&unchanged),
+                still: Some(&still),
             };
             let mut page = self.view.lock().unwrap().filter(|v| v.0 == doc).map_or(0, |v| v.1);
             let sink: Sink = {

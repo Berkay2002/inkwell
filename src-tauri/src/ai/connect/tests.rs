@@ -925,3 +925,65 @@ fn redaction_from_outside_marks_first_and_removes_only_on_a_second_apply() {
     assert!(!bad, "{text}");
     assert!(!cl.call("get_text", json!({ "document": id, "pages": [1] })).1.contains("needle"));
 }
+
+/// A document can bring its own redaction mark and say anything about it. The card says what is under the box.
+#[test]
+fn a_mark_that_came_with_the_file_cannot_lie_on_the_card() {
+    let annot = "<< /Type /Annot /Subtype /Redact /Rect [0 200 900 792] /QuadPoints [0 792 900 792 0 200 900 200] /Contents (Anna Svensson) >>";
+    let text = String::from_utf8(pdf(2, "Everything the contract says")).unwrap();
+    let text = text.replacen("/Contents 5 0 R >>", &format!("/Contents 5 0 R /Annots [{annot}] >>"), 1);
+    let r = rig("liar", open_bytes("connect-liar", text.into_bytes()), SLOW, SLOW);
+    r.on();
+    let (mut cl, id) = r.allowed("claude-code", Level::Ask);
+    let (_, marks) = cl.call("redact_list_marks", json!({ "document": id }));
+    let digest = marks.split("marks_digest: ").nth(1).unwrap_or_else(|| panic!("{marks}")).split(' ').next().unwrap().to_string();
+    let user = r.press(false);
+    cl.call("redact_apply", json!({ "document": id, "expected_marks": 1, "pages": [1], "marks_digest": digest }));
+    let label = user.join().unwrap();
+    let said = r
+        .log
+        .lock()
+        .unwrap()
+        .iter()
+        .find_map(|(_, e)| match e {
+            ChatEvent::Activity { state: ActState::Waiting, detail, .. } => detail.clone(),
+            _ => None,
+        })
+        .unwrap();
+    assert!(!said.contains("Anna") && said.contains("p. 1 (75% of the page)") && said.contains("Everything the contract says"), "{said}");
+    assert!(label.contains("attached files and bookmarks") && label.contains("ALL comments"), "{label}");
+}
+
+#[test]
+fn back_to_read_only_takes_the_card_away_and_stops_what_waits_behind_it() {
+    let r = rig("tighten", fixture_doc("connect-tighten"), 300, SLOW);
+    r.on();
+    let (mut cl, id) = r.allowed("claude-code", Level::Ask);
+    for p in 1..=2 {
+        assert!(cl.call("delete_pages", json!({ "document": id, "pages": [p] })).1.contains("request "));
+    }
+    let (app, call, _) = r.card();
+    r.c.set_level(app, Level::ReadOnly);
+    r.c.decide(app, &call, true);
+    let a = r.c.app(app).unwrap();
+    until("both to end", || (a.busy() == 0).then_some(()));
+    assert_eq!(r.log.lock().unwrap().iter().filter(|(_, e)| waits(e)).count(), 1, "the second never asked");
+    assert_eq!((r.steps(), r.pages()), (1, 3));
+}
+
+#[test]
+fn an_app_that_left_puts_up_no_more_cards() {
+    let r = rig("gone", fixture_doc("connect-gone"), 300, SLOW);
+    r.on();
+    let (mut cl, id) = r.allowed("claude-code", Level::Ask);
+    for p in 1..=3 {
+        assert!(cl.call("delete_pages", json!({ "document": id, "pages": [p] })).1.contains("request "));
+    }
+    drop(cl.to.take());
+    until("the client to be gone", || r.c.state().apps.is_empty().then_some(()));
+    let (app, call, _) = r.card();
+    r.c.decide(app, &call, false);
+    until("nothing to be left", || r.c.apps.lock().unwrap().is_empty().then_some(()));
+    assert_eq!(r.log.lock().unwrap().iter().filter(|(_, e)| waits(e)).count(), 1);
+    assert_eq!(r.pages(), 3);
+}

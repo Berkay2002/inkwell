@@ -459,6 +459,46 @@ pub fn list_marks(doc: &PdfDocument) -> Result<Vec<Mark>> {
     Ok(out)
 }
 
+/// What a pending mark takes away: the text really under it (its label is only what the file says) and how much
+/// of the page it covers, 0 to 1.
+pub struct Covered {
+    pub page: i32,
+    pub xref: i32,
+    pub text: String,
+    pub share: f32,
+}
+
+pub fn covered(doc: &PdfDocument) -> Result<Vec<Covered>> {
+    let mut out = Vec::new();
+    for p in 0..doc.page_count()? {
+        let page = doc.load_pdf_page(p)?;
+        let marks = redact_annots(&page);
+        if marks.is_empty() {
+            continue;
+        }
+        let (b, pt) = (page.bounds()?, index_page(&page)?);
+        for a in marks {
+            let mut rects: Vec<Rect> = a.quad_points()?.into_iter().map(Rect::from).collect();
+            if rects.is_empty() {
+                rects.push(a.rect()?);
+            }
+            let area = |r: &Rect| (r.x1.min(b.x1) - r.x0.max(b.x0)).max(0.0) * (r.y1.min(b.y1) - r.y0.max(b.y0)).max(0.0);
+            let share = (rects.iter().map(area).sum::<f32>() / ((b.x1 - b.x0) * (b.y1 - b.y0)).max(1.0)).min(1.0);
+            let one = PageMarks { page: p, marks: vec![MarkGeom { rects, pdf_rects: Vec::new(), style: MarkStyle::default() }] };
+            let (mut text, mut line) = (String::new(), None);
+            for c in pt.chars.iter().filter(|c| one.covers(&c.quad)) {
+                if line.is_some_and(|l| l != c.line) {
+                    text.push(' ');
+                }
+                line = Some(c.line);
+                text.push(c.c);
+            }
+            out.push(Covered { page: p, xref: a.xref()?, text, share });
+        }
+    }
+    Ok(out)
+}
+
 fn style_of(a: &PdfObject) -> Result<MarkStyle> {
     let fill = match a.get_dict("IC")?.map(|c| nums(&c)).transpose()?.as_deref() {
         Some(&[g]) => [g; 3],

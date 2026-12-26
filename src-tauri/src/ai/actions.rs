@@ -27,6 +27,12 @@ const AUTHOR: &str = "Assistant";
 /// More hits than this in one call is a sign of a too-loose query, not something to mark blindly.
 const MAX_HITS: usize = 500;
 const MAX_LIST: usize = 150;
+/// The kinds of `add_comment` that mark text.
+const MARKUP: [&str; 4] = ["highlight", "underline", "strikeout", "squiggly"];
+/// The most fields one call fills: the card shows every one.
+const MAX_FIELDS: usize = 100;
+/// The most lines a card has; it says how many more there are.
+const CARD_LINES: usize = 60;
 /// A regex longer than this is not something a person asked for.
 const MAX_REGEX: usize = 200;
 
@@ -327,7 +333,7 @@ pub fn tools() -> Vec<Arc<Tool>> {
             },
             redact_find_and_mark,
         )
-        .checked(guard_check(Touch::Annotations)),
+        .checked(mark_check),
         tool(
             "redact_mark_area",
             "Marks a rectangle of a page for redaction, for what is not text (a signature, a photo, a stamp). Give the \
@@ -342,7 +348,11 @@ pub fn tools() -> Vec<Arc<Tool>> {
                 "bottom": { "type": "number", "minimum": 0, "maximum": 1 },
             } }),
             Class::Edit,
-            |a| format!("Mark an area of p. {} for redaction", int(a, "page").unwrap_or(0)),
+            |a| {
+                let side = |k: &str| fraction(a, k).unwrap_or(0.0);
+                let share = (side("right") - side("left")).max(0.0) * (side("bottom") - side("top")).max(0.0);
+                format!("Mark an area of p. {} ({}) for redaction", int(a, "page").unwrap_or(0), share_words(share))
+            },
             redact_mark_area,
         )
         .checked(guard_check(Touch::Annotations)),
@@ -372,7 +382,7 @@ pub fn tools() -> Vec<Arc<Tool>> {
             },
             redact_unmark,
         )
-        .checked(guard_check(Touch::Annotations)),
+        .checked(unmark_check),
         tool(
             "redact_apply",
             "PERMANENTLY redacts every marked item: the marked text, images and page content are removed from the \
@@ -450,6 +460,7 @@ pub fn tools() -> Vec<Arc<Tool>> {
                     ("note", Some(f)) => format!("Add a note next to “{}”{said}", one_line(f, 40)),
                     ("note", None) => format!("Add a note on p. {}{said}", int(a, "page").unwrap_or(0)),
                     ("reply", _) => format!("Reply to a comment{said}"),
+                    (k, _) if !MARKUP.contains(&k) => "Add a comment".into(),
                     (k, _) => match query_with(a, "find") {
                         Ok((_, what)) => {
                             let which = if bool_arg(a, "first_only", false) { "the first match of" } else { "every match of" };
@@ -539,7 +550,137 @@ pub(super) fn cap(s: &str) -> String {
     c.next().map_or_else(String::new, |f| f.to_uppercase().collect::<String>() + c.as_str())
 }
 
+// ---- what a card says ---------------------------------------------------------------------------
+
+/// `s` on one line, and when it is cut how long it is, so that nothing is left out unseen.
+pub(super) fn quoted(s: &str, max: usize) -> String {
+    let line = s.split_whitespace().collect::<Vec<_>>().join(" ");
+    let n = line.chars().count();
+    if n > max { format!("“{}” ({n} characters in all)", clip(&line, max)) } else { format!("“{line}”") }
+}
+
+fn share_words(share: f32) -> String {
+    match (share * 100.0).round() as u32 {
+        0 => "under 1% of the page".into(),
+        n => format!("{n}% of the page"),
+    }
+}
+
+fn card_lines(mut lines: Vec<String>, more: &str) -> String {
+    let left = lines.len().saturating_sub(CARD_LINES);
+    lines.truncate(CARD_LINES);
+    if left > 0 {
+        lines.push(format!("and {left} more {more}"));
+    }
+    lines.join("\n")
+}
+
+/// The same text once, with how often and where: "“Alex Johnson” ×3 on pp. 2, 5".
+fn by_text(found: impl Iterator<Item = (u32, String)>) -> Vec<String> {
+    let mut texts: Vec<(String, Vec<u32>)> = Vec::new();
+    let mut at: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    for (page, text) in found {
+        let i = *at.entry(text.clone()).or_insert_with(|| {
+            texts.push((text, Vec::new()));
+            texts.len() - 1
+        });
+        texts[i].1.push(page);
+    }
+    texts
+        .into_iter()
+        .map(|(t, pages)| {
+            let times = if pages.len() > 1 { format!(" ×{}", pages.len()) } else { String::new() };
+            format!("{}{times} on {}", quoted(&t, 120), pages_label(&pages))
+        })
+        .collect()
+}
+
+/// Which marks, by what is really under them.
+fn marked_lines(marks: &[crate::redact::Covered]) -> String {
+    let small = |m: &&crate::redact::Covered| m.share < 0.05 && !m.text.trim().is_empty();
+    // the big ones first: they are what must not be missed
+    let mut lines: Vec<String> = marks
+        .iter()
+        .filter(|m| !small(m))
+        .map(|m| {
+            let what = if m.share > 0.98 { format!("All of p. {}", m.page + 1) } else { format!("An area of p. {} ({})", m.page + 1, share_words(m.share)) };
+            if m.text.trim().is_empty() { what } else { format!("{what} with {}", quoted(&m.text, 120)) }
+        })
+        .collect();
+    lines.extend(by_text(marks.iter().filter(small).map(|m| (m.page as u32, m.text.split_whitespace().collect::<Vec<_>>().join(" ")))));
+    card_lines(lines, "marks: look at them in the Redact panel first")
+}
+
+/// The matches of a query: how many, where, the query in full when the headline cuts it, and what they are.
+fn matches_words(q: &FindQuery, hits: &[HitDto]) -> String {
+    let mut pages: Vec<u32> = hits.iter().map(|h| h.page).collect();
+    pages.sort_unstable();
+    pages.dedup();
+    let mut s = format!("{} on {}", plural(hits.len(), "match").replace("matchs", "matches"), pages_label(&pages));
+    let asked = match q {
+        FindQuery::Text { needle, .. } | FindQuery::Regex { pattern: needle, .. } => needle.as_str(),
+        FindQuery::Pattern { .. } => "",
+    };
+    if asked.chars().count() > 40 {
+        let _ = write!(s, "\nLooks for {}", quoted(asked, 300));
+    }
+    if !matches!(q, FindQuery::Text { .. }) {
+        let lines = by_text(hits.iter().map(|h| (h.page, h.text.split_whitespace().collect::<Vec<_>>().join(" "))));
+        let _ = write!(s, "\n{}", card_lines(lines, "different texts"));
+    }
+    s
+}
+
 // ---- redaction --------------------------------------------------------------------------------
+
+/// The card of `redact_find_and_mark`: what is about to be marked, not only what was searched for.
+fn mark_check(c: &Ctx, a: &Value) -> Result<Option<String>, String> {
+    let Some(l) = c.host.lane() else { return Ok(None) };
+    guard(&l, Touch::Annotations, &[])?;
+    let (q, what) = query_arg(a)?;
+    let hits = find_hits(&l, c.cancel, &q, &pages_arg(a, state(&l)?.page_count)?, false)?;
+    if hits.is_empty() {
+        return Err(format!("No match for {what} in the document text: nothing was marked. Scanned pages have no text to match; use redact_mark_area for those."));
+    }
+    Ok(Some(matches_words(&q, &hits)))
+}
+
+/// The marks a `redact_unmark` call names, checked against the document.
+fn chosen_marks(marks: &[MarkDto], a: &Value) -> Result<Vec<(u32, i32)>, String> {
+    if bool_arg(a, "all", false) && a.get("marks").and_then(Value::as_array).is_some_and(|m| !m.is_empty()) {
+        return Err("Give either \"marks\" or \"all\": true, not both. Nothing was changed.".into());
+    }
+    let chosen: Vec<(u32, i32)> = if bool_arg(a, "all", false) {
+        marks.iter().map(|m| (m.page, m.xref)).collect()
+    } else {
+        let ids = a.get("marks").and_then(Value::as_array).ok_or("Give \"marks\" (ids from redact_list_marks) or \"all\": true.")?;
+        let mut v = Vec::new();
+        for id in ids.iter().filter_map(Value::as_str) {
+            let (p, x) = parse_id(id).ok_or_else(|| format!("\"{id}\" is not a mark id (they look like p3#41; see redact_list_marks)."))?;
+            if !marks.iter().any(|m| m.page == p && m.xref == x) {
+                return Err(format!("There is no mark {id}. Nothing was changed; list the marks again."));
+            }
+            if !v.contains(&(p, x)) {
+                v.push((p, x));
+            }
+        }
+        v
+    };
+    if chosen.is_empty() {
+        return Err("There are no redaction marks to remove. Nothing was changed.".into());
+    }
+    Ok(chosen)
+}
+
+/// The card of `redact_unmark`: which boxes go, since some may be the user's own.
+fn unmark_check(c: &Ctx, a: &Value) -> Result<Option<String>, String> {
+    let Some(l) = c.host.lane() else { return Ok(None) };
+    guard(&l, Touch::Annotations, &[])?;
+    let chosen = chosen_marks(&crate::redact::app::list_marks(l.eng, l.doc).map_err(err)?, a)?;
+    let mut marks = crate::redact::app::covered(l.eng, l.doc).map_err(err)?;
+    marks.retain(|m| chosen.contains(&(m.page as u32, m.xref)));
+    Ok(Some(marked_lines(&marks)))
+}
 
 fn redact_find_and_mark(c: &Ctx, a: &Value) -> Result<Output, String> {
     let l = lane(c)?;
@@ -636,28 +777,7 @@ fn redact_unmark(c: &Ctx, a: &Value) -> Result<Output, String> {
     let l = lane(c)?;
     guard(&l, Touch::Annotations, &[])?;
     let marks = crate::redact::app::list_marks(l.eng, l.doc).map_err(err)?;
-    if bool_arg(a, "all", false) && a.get("marks").and_then(Value::as_array).is_some_and(|m| !m.is_empty()) {
-        return Err("Give either \"marks\" or \"all\": true, not both. Nothing was changed.".into());
-    }
-    let chosen: Vec<(u32, i32)> = if bool_arg(a, "all", false) {
-        marks.iter().map(|m| (m.page, m.xref)).collect()
-    } else {
-        let ids = a.get("marks").and_then(Value::as_array).ok_or("Give \"marks\" (ids from redact_list_marks) or \"all\": true.")?;
-        let mut v = Vec::new();
-        for id in ids.iter().filter_map(Value::as_str) {
-            let (p, x) = parse_id(id).ok_or_else(|| format!("\"{id}\" is not a mark id (they look like p3#41; see redact_list_marks)."))?;
-            if !marks.iter().any(|m| m.page == p && m.xref == x) {
-                return Err(format!("There is no mark {id}. Nothing was changed; list the marks again."));
-            }
-            if !v.contains(&(p, x)) {
-                v.push((p, x));
-            }
-        }
-        v
-    };
-    if chosen.is_empty() {
-        return Err("There are no redaction marks to remove. Nothing was changed.".into());
-    }
+    let chosen = chosen_marks(&marks, a)?;
     let state = crate::redact::app::unmark(l.eng, l.doc, &chosen, l.source.clone()).map_err(err)?;
     Ok(landed(&l, state, format!("Removed {}; {} left.", plural(chosen.len(), "redaction mark"), marks.len() - chosen.len())))
 }
@@ -706,7 +826,7 @@ fn sanitize_words(s: &Sanitize) -> String {
         keeps.push("comments");
     }
     if also.len() == 6 {
-        out.push_str(", strip metadata and all hidden data");
+        out.push_str(", delete attached files and bookmarks, strip metadata and all hidden data");
     } else if !also.is_empty() {
         let _ = write!(out, ", strip {}", also.join(", "));
     }
@@ -742,33 +862,14 @@ fn reviewed_marks(l: &Lane, a: &Value) -> Result<(Vec<MarkDto>, Vec<u32>), Strin
     Ok((marks, on))
 }
 
-/// The card of `redact_apply`: the first marked texts, so the user sees what goes, not a count.
+/// The card of `redact_apply`: what is really under every mark. A mark's own label is not shown: it is the file's
+/// word, and a mark that came with the file can say anything.
 fn apply_check(c: &Ctx, a: &Value) -> Result<Option<String>, String> {
     let Some(l) = c.host.lane() else { return Ok(None) };
     guard(&l, Touch::Content, &[])?;
     sanitize_arg(a)?;
-    let (marks, on) = reviewed_marks(&l, a)?;
-    let shown: Vec<String> = marks
-        .iter()
-        .take(3)
-        .map(|m| {
-            if m.whole_page {
-                format!("all of p. {}", m.page + 1)
-            } else {
-                match &m.label {
-                    Some(t) if !t.trim().is_empty() => format!("“{}”", one_line(t, 40)),
-                    _ => format!("an area of p. {}", m.page + 1),
-                }
-            }
-        })
-        .collect();
-    let more = marks.len().saturating_sub(shown.len());
-    Ok(Some(format!(
-        "{}{} · pp. {}",
-        shown.join(", "),
-        if more > 0 { format!(" and {more} more") } else { String::new() },
-        on.iter().map(|p| (p + 1).to_string()).collect::<Vec<_>>().join(", ")
-    )))
+    reviewed_marks(&l, a)?;
+    Ok(Some(marked_lines(&crate::redact::app::covered(l.eng, l.doc).map_err(err)?)))
 }
 
 fn redact_apply(c: &Ctx, a: &Value) -> Result<Output, String> {
@@ -874,8 +975,12 @@ fn comment_check(c: &Ctx, a: &Value) -> Result<Option<String>, String> {
     let Some(l) = c.host.lane() else { return Ok(None) };
     guard(&l, Touch::Annotations, &[])?;
     let kind = str_arg(a, "kind").unwrap_or_default();
-    if !matches!(kind, "highlight" | "underline" | "strikeout" | "squiggly") {
-        return Ok(None);
+    if matches!(kind, "note" | "reply") {
+        // the headline has the first words only
+        return Ok(str_arg(a, "text").filter(|t| t.chars().count() > 80).map(|t| quoted(t, 2000)));
+    }
+    if !MARKUP.contains(&kind) {
+        return Err(format!("Unknown kind \"{}\". Use highlight, underline, strikeout, squiggly, note or reply.", one_line(kind, 40)));
     }
     let (q, what) = query_with(a, "find")?;
     let st = state(&l)?;
@@ -887,10 +992,11 @@ fn comment_check(c: &Ctx, a: &Value) -> Result<Option<String>, String> {
     if hits.is_empty() {
         return Err(format!("{what} does not appear in the document text. Nothing was changed."));
     }
-    let mut pages: Vec<u32> = hits.iter().map(|h| h.page).collect();
-    pages.sort_unstable();
-    pages.dedup();
-    Ok(Some(format!("{} on {}", plural(hits.len(), "match").replace("matchs", "matches"), pages_label(&pages))))
+    let mut s = matches_words(&q, &hits);
+    if let Some(t) = str_arg(a, "text").filter(|t| t.chars().count() > 80) {
+        let _ = write!(s, "\nThe note: {}", quoted(t, 2000));
+    }
+    Ok(Some(s))
 }
 
 fn add_comment(c: &Ctx, a: &Value) -> Result<Output, String> {
@@ -1051,7 +1157,10 @@ type FillPlan = Vec<(u32, i32, FieldValue, String)>;
 /// Resolves the call's fields against the form the model was shown (visible fields only) and
 /// refuses what cannot be filled, before anything is asked or changed.
 fn fill_plan(l: &Lane, a: &Value) -> Result<FillPlan, String> {
-    let items =a.get("fields").and_then(Value::as_array).filter(|f| !f.is_empty()).ok_or("\"fields\" is required: a list of { field, value }.")?;
+    let items = a.get("fields").and_then(Value::as_array).filter(|f| !f.is_empty()).ok_or("\"fields\" is required: a list of { field, value }.")?;
+    if items.len() > MAX_FIELDS {
+        return Err(format!("At most {MAX_FIELDS} fields in one call. Nothing was changed."));
+    }
     let form = forms::list_all(l.eng, l.doc).map_err(err)?;
     // the fields list_form_fields shows: a hidden field is not offered, so it is not filled either
     let visible: Vec<&FieldDto> = form.fields.iter().filter(|f| !f.hidden).collect();
@@ -1059,6 +1168,7 @@ fn fill_plan(l: &Lane, a: &Value) -> Result<FillPlan, String> {
         return Err("The document has no form fields. Nothing was changed.".into());
     }
     let mut plan: Vec<(u32, i32, FieldValue, String)> = Vec::new();
+    let mut filled = Vec::new();
     for it in items {
         let key = it.get("field").and_then(Value::as_str).map(str::trim).filter(|k| !k.is_empty()).ok_or("each item needs a \"field\" (a name or id from list_form_fields).")?;
         let value = value_of(it.get("value").unwrap_or(&Value::Null)).map_err(|e| format!("Field \"{key}\": {e}."))?;
@@ -1084,6 +1194,10 @@ fn fill_plan(l: &Lane, a: &Value) -> Result<FillPlan, String> {
         if target.password {
             return Err(format!("The field \"{}\" is a password field: the user types it themselves. Nothing was changed.", target.name));
         }
+        if filled.contains(&target.node) {
+            return Err(format!("The field \"{}\" is there twice. Nothing was changed; give each field once.", target.name));
+        }
+        filled.push(target.node);
         plan.push((target.page, target.xref, value, target.name.clone()));
     }
     Ok(plan)
@@ -1097,8 +1211,8 @@ fn fill_targets(plan: &[(u32, i32, FieldValue, String)]) -> Vec<(u32, i32, Strin
 fn value_words(v: &FieldValue) -> String {
     match v {
         FieldValue::Checked(b) => if *b { "on".to_string() } else { "off".to_string() },
-        FieldValue::Text(t) => format!("“{}”", one_line(t, 60)),
-        FieldValue::Many(m) => format!("[{}]", m.iter().map(|x| one_line(x, 30)).collect::<Vec<_>>().join(", ")),
+        FieldValue::Text(t) => quoted(t, 2000),
+        FieldValue::Many(m) => m.iter().map(|x| quoted(x, 200)).collect::<Vec<_>>().join(", "),
     }
 }
 
@@ -1108,11 +1222,8 @@ fn fill_check(c: &Ctx, a: &Value) -> Result<Option<String>, String> {
     let Some(l) = c.host.lane() else { return Ok(None) };
     let plan = fill_plan(&l, a)?;
     guard(&l, Touch::Fields, &fill_targets(&plan))?;
-    let mut lines: Vec<String> = plan.iter().take(8).map(|(_, _, v, n)| format!("{} = {}", one_line(n, 40), value_words(v))).collect();
-    if plan.len() > 8 {
-        lines.push(format!("and {} more", plan.len() - 8));
-    }
-    Ok(Some(lines.join(" · ")))
+    // every one of them: the last could be the one that matters
+    Ok(Some(plan.iter().map(|(_, _, v, n)| format!("{} = {}", one_line(n, 80), value_words(v))).collect::<Vec<_>>().join("\n")))
 }
 
 fn fill_form_fields(c: &Ctx, a: &Value) -> Result<Output, String> {

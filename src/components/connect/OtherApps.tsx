@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useConnect, type Card, type Level, type OtherApp } from "../../lib/connect";
 import { useActiveDoc, useStore } from "../../store";
 import { ApprovalCard } from "../assistant/ApprovalCard";
@@ -41,15 +41,25 @@ export function AppQuestions() {
   );
 }
 
-/** False for the first moment a question is on screen (and after `what` it asks about changes): a click or the
- *  second half of a double click that was meant for what was there before must not answer it. */
-function useReady(what: unknown): boolean {
+/** Ready once the buttons of the card have been in sight for a moment, with nothing over them (and again after
+ *  `what` it asks about changes): a click or the second half of a double click that was meant for what was there
+ *  before must not answer it. */
+function useReady(what: unknown) {
+  const card = useRef<HTMLDivElement>(null);
   const [ready, setReady] = useState<{ what: unknown } | null>(null);
   useEffect(() => {
-    const t = setTimeout(() => setReady({ what }), 600);
-    return () => clearTimeout(t);
+    let since = 0;
+    const look = () => {
+      const row = card.current?.querySelector(".ax-row");
+      const r = row?.firstElementChild?.getBoundingClientRect();
+      const seen = r && document.visibilityState === "visible" && row!.contains(document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2));
+      since = seen ? since || performance.now() : 0;
+      setReady((was) => (since && performance.now() - since >= 600 ? (was?.what === what && was ? was : { what }) : null));
+    };
+    const t = setInterval(look, 100);
+    return () => clearInterval(t);
   }, [what]);
-  return ready !== null && ready.what === what;
+  return { card, ready: ready !== null && ready.what === what };
 }
 
 function AppConsent({ app }: { app: OtherApp }) {
@@ -57,9 +67,9 @@ function AppConsent({ app }: { app: OtherApp }) {
   const [level, setLevel] = useState(app.level);
   const { answer } = useConnect.getState();
   const again = doc != null && app.refused.includes(doc.id);
-  const ready = useReady(doc?.id);
+  const { card, ready } = useReady(doc?.id);
   return (
-    <div className="ax-card cn-card" role="group" aria-label={`Permission for ${app.name}`}>
+    <div ref={card} className="ax-card cn-card" role="group" aria-label={`Permission for ${app.name}`}>
       <h3>{doc ? `Send this document to ${app.name}?` : `${app.name} wants to read a document`}</h3>
       {doc ? (
         <>
@@ -109,9 +119,9 @@ function LevelChoice({ name, value, onChange }: { name: string; value: Level; on
 function AppChange({ card }: { card: Card }) {
   const doc = useStore((s) => s.docs[card.doc]);
   const front = useStore((s) => s.active === card.doc);
-  const ready = useReady(card.a.id);
+  const { card: box, ready } = useReady(card.a.id);
   return (
-    <div className="ax-card cn-card" role="group" aria-label={`${card.name} wants to change ${doc?.name ?? "a document"}`}>
+    <div ref={box} className="ax-card cn-card" role="group" aria-label={`${card.name} wants to change ${doc?.name ?? "a document"}`}>
       <h3>{card.name} wants to</h3>
       <ApprovalCard a={card.a} disabled={!ready} decide={(allow) => useConnect.getState().decide(card, allow)} />
       <p className="cn-in">

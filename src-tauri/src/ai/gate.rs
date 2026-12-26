@@ -39,8 +39,8 @@ pub(super) struct Gate<'a> {
     pub closed: &'a AtomicBool,
     /// How long a card may wait, in ms.
     pub approval_ms: u64,
-    /// Asked after Apply: is the document still the one the card was about? `None`: not asked.
-    pub unchanged: Option<&'a dyn Fn() -> bool>,
+    /// Asked after Apply: does what the card said still hold? An `Err` says why not. `None`: not asked.
+    pub still: Option<&'a dyn Fn() -> Result<(), String>>,
 }
 
 /// What one call works against, with or without a chat behind it.
@@ -60,6 +60,15 @@ pub(super) fn parse_args(v: Option<&Value>) -> Value {
         None => Value::Null,
     };
     if args.is_null() { json!({}) } else { args }
+}
+
+/// What a card shows, without the characters that are not seen but change how the rest reads (right-to-left
+/// overrides, zero-width ones): the words may come from the model or the document.
+fn plain(s: String) -> String {
+    let hidden = |c: char| {
+        (c.is_control() && c != '\n') || matches!(c, '\u{ad}' | '\u{61c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}')
+    };
+    if s.contains(hidden) { s.replace(hidden, "") } else { s }
 }
 
 /// Runs one call. `page` is the page in view, which `go_to_page` and `show_source` move within the turn.
@@ -85,7 +94,7 @@ pub(super) fn run_call(
         });
         return Err(why);
     };
-    let label = (tool.label)(args);
+    let label = plain((tool.label)(args));
     let act = |state: ActState, detail: Option<String>| {
         sink(ChatEvent::Activity {
             id: call_id.to_string(),
@@ -115,7 +124,7 @@ pub(super) fn run_call(
     let mut card = None;
     if let Some(check) = &tool.check {
         match catch_unwind(AssertUnwindSafe(|| check(&tc, args))) {
-            Ok(Ok(detail)) => card = detail,
+            Ok(Ok(detail)) => card = detail.map(plain),
             Ok(Err(e)) => {
                 act(ActState::Failed, Some(e.clone()));
                 return Err(e);
@@ -155,8 +164,7 @@ pub(super) fn run_call(
             act(ActState::Rejected, why.map(str::to_string));
             return Err(text.into());
         }
-        if gate.unchanged.is_some_and(|same| !same()) {
-            let e = "The document changed while the question was on screen, so nothing was done. Read it again and ask again.".to_string();
+        if let Some(Err(e)) = gate.still.map(|still| still()) {
             act(ActState::Failed, Some(e.clone()));
             return Err(e);
         }
@@ -202,4 +210,14 @@ fn await_decision(gate: &Gate, call_id: &str, rx: Receiver<bool>) -> Decision {
     // late answer is a no-op. Removing under the lock settles a decide racing the timeout.
     gate.approvals.lock().unwrap().remove(call_id);
     decision
+}
+
+#[cfg(test)]
+mod plain_tests {
+    #[test]
+    fn a_card_has_no_characters_that_turn_or_hide_the_others() {
+        let p = |s: &str| super::plain(s.into());
+        assert_eq!(p("Amount = “\u{202e}0001\u{202c}”\nsecond\u{200b}\u{7}"), "Amount = “0001”\nsecond");
+        assert_eq!(p("Åsa עברית 東京"), "Åsa עברית 東京");
+    }
 }
