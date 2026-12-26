@@ -132,7 +132,7 @@ Three states, all in the panel:
   flow, never sees the password or token;
 * signed in: the plan type (`max`, `pro`, …) next to the provider name in the picker.
 
-With an API key or an endpoint there is no sign-in to ask about; the short-lived child then reports whether it runs on that.
+With an API key or an endpoint there is no sign-in to ask about; the short-lived child then reports whether it uses that key.
 
 ## UI
 
@@ -175,7 +175,7 @@ Three choices in the Claude settings, the same for both ways to run it (`ai/clau
 | **API key**, billed per use | `ANTHROPIC_API_KEY` | `apiKeySource` = `ANTHROPIC_API_KEY` |
 | **Another endpoint**, an address with its own key or token | `ANTHROPIC_BASE_URL`, and `ANTHROPIC_API_KEY` or `ANTHROPIC_AUTH_TOKEN` | the same, or `tokenSource` = `ANTHROPIC_AUTH_TOKEN` |
 
-* **Checked, not assumed.** Claude Code's answer to `initialize` names what it runs on. The panel shows that beside
+* **Checked, not assumed.** Claude Code's answer to `initialize` names the sign-in or key it uses. The panel shows the matching choice beside
   "Claude", and a question is only sent when it matches the choice. (Claude Code does not report the address itself; that
   it is used was checked with a server on 127.0.0.1.)
 * **Never one for another.** A reached limit, a lost sign-in, a refused key or an address that does not answer is said,

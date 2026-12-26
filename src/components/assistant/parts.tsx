@@ -28,7 +28,7 @@ const providerNote = (p: ProviderId, claude: ClaudeSetup | null): string =>
         ? `Goes through Claude Code to ${endpointOf(claude)}, not to Anthropic.`
         : "Uses your Claude Code login; usage counts against your Claude plan.";
 
-/** What Claude runs on, as Claude Code itself reports it, short enough for the pill. */
+/** What Claude runs on, once Claude Code reports the sign-in or key that goes with it, short enough for the pill. */
 function useRunsOn(): string | null {
   const status = useAi((s) => s.statuses.claude);
   const address = useAi((s) => s.claude?.endpoint?.address);

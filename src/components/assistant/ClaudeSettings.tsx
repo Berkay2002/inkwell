@@ -1,5 +1,5 @@
 import { type FormEvent, type ReactNode, useState } from "react";
-import { type RunsOn, runsOnLabel } from "../../lib/ai";
+import { type RunsOn, runsOnReport } from "../../lib/ai";
 import { useAi } from "../../lib/aiStore";
 import "../comments/stamps.css";
 import "../connect/connect.css";
@@ -139,7 +139,7 @@ function Account() {
         {at !== setup.runsOn
           ? "Not in use until you save its key."
           : reported?.runsOn
-            ? `Claude Code reports that it runs on ${runsOnLabel(reported.runsOn, setup)}.`
+            ? `Claude Code reports that it ${runsOnReport(reported.runsOn, setup)}.`
             : (reported?.error ??
               (status === "loading"
                 ? "Asking Claude Code…"

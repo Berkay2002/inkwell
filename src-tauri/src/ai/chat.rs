@@ -117,7 +117,7 @@ pub struct Status {
     pub version: Option<String>,
     /// What `error` is about, as in `ChatEvent::Error`.
     pub hint: Option<&'static str>,
-    /// What Claude Code says it runs on, where that is what the user chose.
+    /// What the user chose, once Claude Code reports the sign-in or key that goes with it.
     pub runs_on: Option<super::claude::RunsOnName>,
 }
 

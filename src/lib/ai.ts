@@ -27,7 +27,7 @@ export interface AiStatus {
   version?: string | null;
   /** What `error` is about, as in the chat's `error` event. */
   hint?: string | null;
-  /** What Claude Code itself says it runs on, where that is what the user chose. */
+  /** What the user chose, once Claude Code reports the sign-in or key that goes with it. */
   runsOn?: RunsOn | null;
 }
 
@@ -153,8 +153,9 @@ export interface ClaudeSetup {
 /** The address Claude's requests go to instead of Anthropic, if the user chose one. */
 export const endpointOf = (c: ClaudeSetup | null) => (c?.runsOn === "endpoint" ? (c.endpoint?.address ?? null) : null);
 
-export const runsOnLabel = (r: RunsOn, c: ClaudeSetup | null) =>
-  r === "subscription" ? "your subscription" : r === "key" ? "your API key" : `the key for ${c?.endpoint?.address ?? "your endpoint"}`;
+/** What Claude Code reports, in words: which sign-in or key it uses. It does not report an address. */
+export const runsOnReport = (r: RunsOn, c: ClaudeSetup | null) =>
+  r === "subscription" ? "runs on your subscription" : r === "key" ? "uses your API key" : `uses the key for ${c?.endpoint?.address ?? "your endpoint"}`;
 export const aiClaudeSetup = () => invoke<ClaudeSetup>("ai_claude_setup");
 export const aiClaudeRunOn = (runsOn: RunsOn) => invoke<void>("ai_claude_run_on", { runsOn });
 export const aiClaudeUseKey = (key: string) => invoke<void>("ai_claude_use_key", { key });
