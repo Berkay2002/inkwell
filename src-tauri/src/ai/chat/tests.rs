@@ -61,6 +61,7 @@ fn ask_req(q: &str) -> AskRequest {
         current_page: Some(0),
         selection: None,
         permissions: Mode::Ask,
+        endpoint: None,
     }
 }
 
@@ -980,6 +981,7 @@ fn live_codex_smoke() {
         current_page: Some(0),
         selection: None,
         permissions: Mode::Ask,
+        endpoint: None,
     };
     // the real engine behind the tools: real title, outline and page images
     let go =|r: AskRequest| {

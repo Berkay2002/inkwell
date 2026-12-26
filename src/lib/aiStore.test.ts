@@ -1,5 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import type { ChatEvent } from "./ai";
+import type { ChatEvent, ClaudeSetup } from "./ai";
+
+const SETUP: ClaudeSetup = vi.hoisted(() => ({ path: null, sdk: false, runsOn: "subscription", endpoint: null, hasKey: false, hasEndpointKey: false }) as const);
 
 // store.ts reads localStorage at import time; vitest runs in node.
 vi.hoisted(() => {
@@ -24,7 +26,9 @@ vi.mock("./ai", () => ({
   aiToolDecision: vi.fn(() => Promise.resolve()),
   aiSetPermissions: vi.fn(() => Promise.resolve()),
   aiPickClaudePath: vi.fn((): Promise<string | null> => Promise.resolve("C:\\tools\\claude.exe")),
-  aiClaudeSetup: vi.fn(() => Promise.resolve({ path: null as string | null, sdk: false })),
+  aiClaudeSetup: vi.fn(() => Promise.resolve(SETUP)),
+  aiClaudeRunOn: vi.fn(() => Promise.resolve()),
+  endpointOf: (c: ClaudeSetup | null) => (c?.runsOn === "endpoint" ? (c.endpoint?.address ?? null) : null),
   aiClaudeUseSdk: vi.fn(() => Promise.resolve()),
   aiClearClaudePath: vi.fn(() => Promise.resolve()),
   loadSettings: () => ({
@@ -35,6 +39,7 @@ vi.mock("./ai", () => ({
     claudeEffort: null,
     consent: false,
     claudeConsent: false,
+    claudeEndpointConsent: null,
     hideSources: false,
     width: 400,
     mode: "docked",
@@ -74,7 +79,7 @@ beforeEach(() => {
     mark: null,
     statuses: {},
     claude: null,
-    settings: { ...useAi.getState().settings, consent: false, claudeConsent: false, provider: "codex" },
+    settings: { ...useAi.getState().settings, consent: false, claudeConsent: false, claudeEndpointConsent: null, provider: "codex" },
   });
 });
 
@@ -379,7 +384,7 @@ describe("assistant store", () => {
 
     it("a picked claude is kept by Rust; the store only shows it and looks again", async () => {
       // Rust answers the re-check with the file it kept
-      vi.mocked(ai.aiClaudeSetup).mockResolvedValueOnce({ path: "C:\\tools\\claude.exe", sdk: false });
+      vi.mocked(ai.aiClaudeSetup).mockResolvedValueOnce({ ...SETUP, path: "C:\\tools\\claude.exe" });
       const err = await useAi.getState().pickClaudePath();
       await new Promise((r) => setTimeout(r, 0));
       expect(err).toBeNull();
@@ -398,7 +403,7 @@ describe("assistant store", () => {
     });
 
     it("forgetting the file asks Rust to clear it and checks again", async () => {
-      useAi.setState({ claude: { path: "C:\\tools\\claude.exe", sdk: false } });
+      useAi.setState({ claude: { ...SETUP, path: "C:\\tools\\claude.exe" } });
       useAi.getState().clearClaudePath();
       await new Promise((r) => setTimeout(r, 0));
       expect(ai.aiClearClaudePath).toHaveBeenCalledTimes(1);
@@ -407,14 +412,40 @@ describe("assistant store", () => {
     });
 
     it("the other way to run Claude is Rust's to keep, and a failure to save it is said", async () => {
-      vi.mocked(ai.aiClaudeSetup).mockResolvedValueOnce({ path: null, sdk: true });
+      vi.mocked(ai.aiClaudeSetup).mockResolvedValue({ ...SETUP, sdk: true });
+      // the panel is asking Claude just now: that answer would be about the old choice
+      let old: (s: ai.AiStatus) => void = () => {};
+      vi.mocked(ai.aiStatus).mockReturnValueOnce(new Promise((r) => (old = r)));
+      useAi.getState().refreshStatus("claude");
       expect(await useAi.getState().useClaudeSdk(true)).toBeNull();
       await new Promise((r) => setTimeout(r, 0));
       expect(ai.aiClaudeUseSdk).toHaveBeenCalledWith(true);
       expect(useAi.getState().claude?.sdk).toBe(true);
-      expect(ai.aiStatus).toHaveBeenCalledWith("claude");
+      old({ installed: true, loggedIn: true, account: null, plan: "old", models: [], error: null });
+      await new Promise((r) => setTimeout(r, 0));
+      expect(useAi.getState().statuses.claude).not.toMatchObject({ plan: "old" });
+      vi.mocked(ai.aiClaudeSetup).mockResolvedValue(SETUP);
       vi.mocked(ai.aiClaudeUseSdk).mockRejectedValueOnce("The setting could not be saved: full");
       expect(await useAi.getState().useClaudeSdk(false)).toContain("could not be saved");
+    });
+
+    it("another address is agreed to by name, and a changed one is asked about again", async () => {
+      const at = (address: string): ClaudeSetup => ({ ...SETUP, runsOn: "endpoint", endpoint: { address, token: true }, hasEndpointKey: true });
+      const q = { kind: "ask" as const, question: "q" };
+      useAi.getState().setSettings({ provider: "claude", claudeConsent: true });
+      useAi.setState({ claude: at("https://one.example"), chats: {} });
+      useAi.getState().ask(1, q);
+      expect(ai.aiAsk).not.toHaveBeenCalled(); // the yes for Anthropic does not count here
+      useAi.getState().grantConsent();
+      expect(vi.mocked(ai.aiAsk).mock.calls[0][1].endpoint).toBe("https://one.example");
+      emit({ kind: "cancelled" });
+      useAi.setState({ claude: at("https://two.example") });
+      useAi.getState().ask(1, q);
+      expect(ai.aiAsk).toHaveBeenCalledTimes(1);
+      expect(useAi.getState().pending).not.toBeNull();
+      useAi.setState({ claude: SETUP, pending: null });
+      useAi.getState().ask(1, q);
+      expect(vi.mocked(ai.aiAsk).mock.calls[1][1].endpoint).toBeNull();
     });
 
     it("a reset event empties the lead-in text before a tool call", () => {

@@ -164,6 +164,10 @@
   min-height: 50px;
   padding: 8px 10px 8px 18px;
 }
+/* clear of the layout switch above (.ax-layouts), now that the pill also says what Claude runs on */
+.ax-dock .ax-head {
+  padding-top: 20px;
+}
 .ax-head.drag {
   cursor: grab;
   touch-action: none;
@@ -220,6 +224,19 @@
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+.ax-pill-on {
+  overflow: hidden;
+  max-width: 160px;
+  font-size: 12px;
+  color: var(--ax-dim);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+/* as tall as the round buttons beside it */
+.ax-pill-on.in-bar {
+  flex: none;
+  line-height: 36px;
 }
 .ax-seg {
   display: inline-flex;

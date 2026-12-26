@@ -3,7 +3,7 @@
 A free, open-source alternative to Adobe Acrobat Pro for Windows: every Acrobat Pro tool area, from editing, forms and signatures to redaction, OCR, compare, preflight and print production, running locally with no account and no cloud.
 
 The built-in AI assistant uses your own subscription: it drives the Codex (ChatGPT) or Claude Code CLI you already have
-signed in on your PC, with no API key, and by default every edit it proposes waits for your approval
+signed in on your PC. Claude can also run on your own API key or another endpoint, if you choose that. By default every edit it proposes waits for your approval
 ([how it works](docs/acrobat-coverage.md#the-assistant-uses-your-own-ai-subscription)). It also works the other way round:
 Claude Desktop, Claude Code and Codex can work in the PDF you have open in Inkwell, once you switch that on
 ([connect](docs/connect.md)).
@@ -15,7 +15,7 @@ Tauri 2 (WebView2) shell, Rust engine on a patched MuPDF, React + TypeScript + V
 ## Privacy
 
 No accounts, no telemetry. The only outside connection is the optional assistant, which runs your own signed-in Codex or
-Claude Code CLI. Other AI apps on your computer can reach a document only after you switch that on and allow that document.
+Claude Code CLI (or, if you set one, sends to the endpoint you chose for Claude). Other AI apps on your computer can reach a document only after you switch that on and allow that document.
 
 ## Features
 

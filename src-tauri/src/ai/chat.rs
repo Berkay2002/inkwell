@@ -89,6 +89,9 @@ pub struct AskRequest {
     /// What the model may change without asking (`ask` when absent).
     #[serde(default)]
     pub permissions: Mode,
+    /// Claude only: the address the user agreed to send this document to, when that is not Anthropic.
+    #[serde(default)]
+    pub endpoint: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -114,6 +117,8 @@ pub struct Status {
     pub version: Option<String>,
     /// What `error` is about, as in `ChatEvent::Error`.
     pub hint: Option<&'static str>,
+    /// What Claude Code says it runs on, where that is what the user chose.
+    pub runs_on: Option<super::claude::RunsOnName>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -346,6 +351,7 @@ impl Assistant {
             error: None,
             version: None,
             hint: None,
+            runs_on: None,
         };
         let (client, _) = match self.ensure_server() {
             Ok(c) => c,

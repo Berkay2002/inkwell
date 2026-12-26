@@ -6,12 +6,15 @@
 //   die-once:<f>  exits during the first turn if file <f> does not exist yet (creates it)
 //   hang          streams two deltas then goes silent
 //   loggedout     `auth status` says so, and a turn fails with authentication_failed
-//   apikey        the init event says the key source is an API key
+//   apikey        reports an API key nobody gave it (a Console sign-in), in its account and in the init event
+//   apikey-late   the same, but only in the init event (a CLI that says nothing about its account)
 //   limit         the turn fails with a rate limit
 //   tools=<json>  before answering, calls Inkwell's MCP tools listed as
 //                 [{"tool": "test_edit", "arguments": {...}}] through the server in --mcp-config
 //                 (a step {"noauth": true} sends a request without the bearer token instead; a step
 //                 {"ask": "Bash"} asks the Agent SDK whether that tool may run)
+// It reports what it runs on by ANTHROPIC_API_KEY / ANTHROPIC_AUTH_TOKEN, as the real one does; with
+// ANTHROPIC_BASE_URL it sends one request there before it answers, and tries again when that fails.
 // FAKE_CLAUDE_LOG=<file>: appends one JSON line per start (arguments, the environment's names);
 // <file>.trace gets one line per message in/out and every crash, for failing tests.
 import fs from "node:fs";
@@ -59,6 +62,15 @@ const say = (text, code) => {
   fs.writeSync(1, text + "\n");
   process.exit(code);
 };
+const keySource = mode.startsWith("apikey") ? "/login managed key" : process.env.ANTHROPIC_API_KEY ? "ANTHROPIC_API_KEY" : "none";
+const account = {
+  apiProvider: "firstParty",
+  ...(keySource !== "none"
+    ? { tokenSource: "claude.ai", apiKeySource: keySource }
+    : process.env.ANTHROPIC_AUTH_TOKEN
+      ? { tokenSource: "ANTHROPIC_AUTH_TOKEN" }
+      : { email: "tester@example.com", subscriptionType: "Claude Max" }),
+};
 if (args[0] === "--version") say("9.9.9 (Fake Claude Code)", 0);
 // FAKE_CLAUDE_OLD=1: a CLI from before `--autocompact`
 if (args[0] === "--help") say(`Usage: claude [options]\n  --tools <tools>\n${process.env.FAKE_CLAUDE_OLD ? "" : "  --autocompact <auto|tokens>  Auto-compact window size\n"}`, 0);
@@ -103,7 +115,7 @@ readline.createInterface({ input: process.stdin }).on("line", (line) => {
               { value: "sonnet", displayName: "Sonnet 5.5", description: "x", supportsEffort: true, supportedEffortLevels: ["low", "medium", "high"] },
               { value: "claude-haiku-4-5-20251001", displayName: "Haiku 4.5", description: "x" },
             ],
-            account: { email: "tester@example.com", subscriptionType: "max", apiProvider: "firstParty" },
+            account: mode === "apikey-late" ? undefined : account,
             claude_code_version: "9.9.9",
           },
         },
@@ -157,7 +169,19 @@ async function runTurn(prompt) {
   const markers = prompt.match(/\[p\d+\.\d+\]/g) ?? [];
   log(`turn ${n} session=${sessionId} model=${model} effort=${effort} excerpts=${markers.length} first=${prompt.includes("Document: ")} changed=${prompt.includes("document changed since")}`);
   const started = Date.now();
-  init(mode === "apikey" ? "ANTHROPIC_API_KEY" : "none");
+  init(keySource);
+  for (let attempt = 1; process.env.ANTHROPIC_BASE_URL; attempt++) {
+    const { ANTHROPIC_BASE_URL: base, ANTHROPIC_API_KEY: key, ANTHROPIC_AUTH_TOKEN: token } = process.env;
+    const headers = token ? { Authorization: `Bearer ${token}` } : { "x-api-key": key };
+    const r = await fetch(`${base}/v1/messages`, { method: "POST", headers, body: "{}" }).catch(() => null);
+    if (r?.ok) break;
+    if (r?.status === 400) {
+      out({ type: "result", subtype: "success", is_error: true, result: `API Error: 400 ${await r.text()}`, num_turns: 1, duration_ms: 3 });
+      return;
+    }
+    out({ type: "system", subtype: "api_retry", attempt, max_retries: 10, retry_delay_ms: 50, error_status: r?.status ?? null, error: "x" });
+    await sleep(50);
+  }
 
   if (mode.startsWith("die-once:")) {
     const flag = mode.slice(9);

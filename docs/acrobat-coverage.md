@@ -38,7 +38,7 @@ Inkwell covers every tool area of Adobe Acrobat Pro, runs locally with no accoun
 | [Action Wizard and batch](batch.md) | Yes | No scheduling or watch folders; text watermarks only; at most 500 files per folder; password-protected sources are skipped |
 | [Article threads](threads.md) | Yes | Extract, split and combine drop article threads; a bead cannot be dragged to another page |
 | [Rich media and 3D](media.md) | Yes | Embedded video and sound play (MP4, WebM, MP3, AAC, WAV, Ogg) but are never edited; no Flash, 3D or linked external media |
-| [AI assistant](ai-actions.md) | Yes, with your own subscription | Runs the Codex or Claude Code CLI you already have installed and signed in; no API key, no local models; cannot sign, set passwords or print |
+| [AI assistant](ai-actions.md) | Yes, with your own subscription | Runs the Codex or Claude Code CLI you already have installed and signed in; no local models of its own; cannot sign, set passwords or print |
 | Cloud features (send for signature, shared review, Document Cloud) | Not offered: Inkwell is local only | Not applicable |
 
 Inkwell runs on Windows only for now.
@@ -47,7 +47,8 @@ Inkwell runs on Windows only for now.
 
 Acrobat's AI Assistant is a paid add-on that runs in Adobe's cloud. Inkwell's assistant instead drives the Codex
 (ChatGPT) or Claude Code CLI already installed and signed in on your PC, so it runs on the ChatGPT or Claude plan you
-already pay for. No API key, and Inkwell never reads, copies or stores your login. You pick the provider per document,
+already pay for. Inkwell never reads, copies or stores your login. If you would rather have Claude run on your own API key or
+another endpoint, you can choose that in the Claude settings. You pick the provider per document,
 and nothing is sent until you agree to it for that provider.
 
 It reads, searches, cites and summarises the document, and it can use Inkwell's own tools: redact, comment, fill forms,

@@ -1,6 +1,7 @@
 //! Claude as the assistant: the user's own installed `claude` (Claude Code), signed in with their own
-//! Claude plan. No API keys, nothing of Anthropic's is read, copied, refreshed, stored or printed by
-//! Inkwell; the login stays where `claude login` put it and only the CLI ever touches it.
+//! Claude plan. Nothing of that login is read, copied, refreshed, stored or printed by Inkwell; it stays
+//! where `claude login` put it and only the CLI ever touches it. An API key or another endpoint is used
+//! only when the user chose that in the settings (`runs_on.rs`).
 //!
 //! One long-lived `claude -p --input-format stream-json` child per open document chat. Its own tools
 //! are off (`--tools ""`) and it sees no user settings, plugins, skills or hooks; it gets Inkwell's
@@ -15,6 +16,7 @@ mod helper;
 pub(super) mod mcp;
 pub(super) mod private;
 mod proc;
+mod runs_on;
 #[cfg(test)]
 mod tests;
 
@@ -29,6 +31,8 @@ use crate::engine::DocId;
 use helper::{Child, Helper};
 use mcp::{Handler, McpServer};
 use proc::{CLOSED, Proc};
+use runs_on::{CredentialManager, Keys, RunsOn};
+pub use runs_on::{Choice, Endpoint, RunsOnName, Secret};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -47,7 +51,6 @@ const START_LIMIT: Duration = Duration::from_secs(30);
 const HELPER: &str = if cfg!(windows) { "inkwell-claude-helper.exe" } else { "inkwell-claude-helper" };
 /// Same limit as Codex's approval card (see `chat.rs`).
 const APPROVAL_TIMEOUT: Duration = Duration::from_secs(240);
-const MODELS_TTL: Duration = Duration::from_secs(600);
 /// Efforts Claude Code accepts; anything else (a Codex leftover such as "minimal") is not passed.
 const EFFORTS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
 /// The window after which Claude Code compacts the conversation itself (`--autocompact`, which takes
@@ -119,7 +122,8 @@ struct Running {
     proc: Arc<dyn Child>,
     /// Through the Agent SDK's helper.
     sdk: bool,
-    /// It said it is up and whose account it runs on (`confirm`).
+    runs_on: RunsOn,
+    /// It said it is up and what it runs on (`confirm`).
     confirmed: bool,
     mcp: McpServer,
     /// The private folder of this child: its working directory and its MCP config.
@@ -205,7 +209,11 @@ pub struct ClaudeProvider {
     interrupt_grace_ms: AtomicU64,
     idle_timeout: Duration,
     sessions: Mutex<HashMap<DocId, Arc<Session>>>,
-    models: Mutex<Option<(Instant, Vec<ModelInfo>)>>,
+    /// The list of the last status.
+    models: Mutex<Vec<ModelInfo>>,
+    /// What the user chose in the settings that `claude` runs on, and where its keys are.
+    choice: Mutex<Choice>,
+    keys: Box<dyn Keys>,
     /// The user's own choice of executable (a setting); `None` = look for it.
     chosen: Mutex<Option<PathBuf>>,
     /// Whether the executable last looked at knows `--autocompact` (an older CLI would refuse to
@@ -276,7 +284,9 @@ impl ClaudeProvider {
             interrupt_grace_ms: AtomicU64::new(INTERRUPT_GRACE.as_millis() as u64),
             idle_timeout,
             sessions: Mutex::new(HashMap::new()),
-            models: Mutex::new(None),
+            models: Mutex::default(),
+            choice: Mutex::default(),
+            keys: Box::new(CredentialManager::new()),
             chosen: Mutex::new(None),
             autocompact: Mutex::new(None),
             start_limit: START_LIMIT,
@@ -324,7 +334,7 @@ impl ClaudeProvider {
 
     fn set_chosen(&self, path: Option<PathBuf>) {
         *self.chosen.lock().unwrap() = path;
-        *self.models.lock().unwrap() = None;
+        self.models.lock().unwrap().clear();
         *self.autocompact.lock().unwrap() = None;
     }
 
@@ -335,6 +345,72 @@ impl ClaudeProvider {
     /// Applies from the next question: `ensure_child` starts the conversation again the new way, with `--resume`.
     pub fn use_sdk(&self, on: bool) {
         self.sdk.store(on, Ordering::SeqCst);
+    }
+
+    pub fn choice(&self) -> Choice {
+        self.choice.lock().unwrap().clone()
+    }
+
+    pub fn has_key(&self, of: RunsOnName) -> bool {
+        self.keys.get(of).is_some()
+    }
+
+    fn runs_on(&self) -> RunsOn {
+        let c = self.choice();
+        match (c.runs_on, c.endpoint) {
+            (RunsOnName::Endpoint, Some(e)) => RunsOn::Endpoint(e, self.keys.get(RunsOnName::Endpoint)),
+            (RunsOnName::Key, _) => RunsOn::Key(self.keys.get(RunsOnName::Key)),
+            _ => RunsOn::Subscription,
+        }
+    }
+
+    /// The user's choice of what `claude` runs on, from the next question. One that runs on something else ends now,
+    /// and a removed key is in no program any more; the conversation goes on with `--resume`.
+    pub fn choose(&self, choice: Choice) -> Result<(), String> {
+        if let Some(e) = &choice.endpoint {
+            if runs_on::vet_address(&e.address).as_ref() != Ok(&e.address) {
+                return Err("That is not an address Claude can use.".into());
+            }
+        } else if choice.runs_on == RunsOnName::Endpoint {
+            return Err("Enter an address first.".into());
+        }
+        *self.choice.lock().unwrap() = choice;
+        let sessions: Vec<_> = self.sessions.lock().unwrap().values().cloned().collect();
+        for s in sessions.iter().filter(|s| !s.busy.load(Ordering::SeqCst)) {
+            self.drop_child(s);
+        }
+        Ok(())
+    }
+
+    /// Keeps the user's API key and runs on it.
+    pub fn use_key(&self, key: String) -> Result<(), String> {
+        self.keys.set(RunsOnName::Key, Some(&Secret::new(key)?))?;
+        self.choose(Choice { runs_on: RunsOnName::Key, ..self.choice() })
+    }
+
+    /// Runs on another endpoint. Its kept key is only ever sent to the address it was entered for: another address
+    /// needs its key entered again.
+    pub fn use_endpoint(&self, address: &str, token: bool, key: Option<String>) -> Result<(), String> {
+        let address = runs_on::vet_address(address)?;
+        match key {
+            Some(k) => {
+                let k = Secret::new(k)?;
+                // never the new key with the old address, or the other way round
+                self.remove_key(RunsOnName::Endpoint)?;
+                self.choose(Choice { runs_on: RunsOnName::Endpoint, endpoint: Some(Endpoint { address, token }) })?;
+                self.keys.set(RunsOnName::Endpoint, Some(&k))
+            }
+            None if self.choice().endpoint.is_some_and(|e| e.address == address) && self.has_key(RunsOnName::Endpoint) => {
+                self.choose(Choice { runs_on: RunsOnName::Endpoint, endpoint: Some(Endpoint { address, token }) })
+            }
+            None => Err("Enter the key for this address.".into()),
+        }
+    }
+
+    /// Deletes a kept key. What Claude runs on stays the user's choice: without its key it does not run.
+    pub fn remove_key(&self, of: RunsOnName) -> Result<(), String> {
+        self.keys.set(of, None)?;
+        self.choose(self.choice())
     }
 
     pub fn set_approval_timeout(&self, d: Duration) {
@@ -360,13 +436,7 @@ impl ClaudeProvider {
         self.sessions.lock().unwrap().entry(doc).or_default().clone()
     }
 
-    /// The names of the variables in the user's environment that would make Claude Code use
-    /// something other than their plan.
-    fn forced(&self) -> Option<String> {
-        let f = exe::forcing(&(self.environment)());
-        (!f.is_empty()).then(|| exe::refusal(&f))
-    }
-
+    /// The environment of a program we start, without a key: `claude` for a question gets that from `RunsOn::add_to`.
     fn env_for_child(&self) -> Vec<(String, String)> {
         let mut env = exe::child_env(&(self.environment)());
         env.extend(self.extra_env.iter().cloned());
@@ -390,21 +460,29 @@ impl ClaudeProvider {
             error: None,
             version: None,
             hint: None,
+            runs_on: None,
         };
         let Some(l) = self.launch() else {
             st.error = Some("Claude Code is not installed.".into());
             return st;
         };
         st.installed = true;
-        if let Some(why) = self.forced() {
-            st.error = Some(why);
-            return st;
-        }
-        let env = self.env_for_child();
+        let runs_on = self.runs_on();
+        let mut env = self.env_for_child();
         st.version = run_capture(&l, &["--version"], &env, Duration::from_secs(10))
             .ok()
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
+        if let Err(why) = runs_on.add_to(&mut env) {
+            (st.error, st.hint) = (Some(why), Some("key"));
+            return st;
+        }
+        // only the subscription has a sign-in to ask about; a key is checked below
+        if runs_on != RunsOn::Subscription {
+            st.logged_in = true;
+            self.look(&l, &env, &runs_on, &mut st);
+            return st;
+        }
         // JSON is its default output; it exits 1 when signed out and still prints `{"loggedIn": false}`
         match run_capture(&l, &["auth", "status"], &env, Duration::from_secs(15)) {
             Ok(out) => match serde_json::from_str::<Value>(out.trim()) {
@@ -420,26 +498,25 @@ impl ClaudeProvider {
             Err(e) => st.error = Some(e),
         }
         if st.logged_in {
-            st.models = self.models_for(&l, &env);
+            self.look(&l, &env, &runs_on, &mut st);
+        }
+        st
+    }
+
+    /// Asks a short-lived `claude` for its models and what it runs on (no model call), and whether the helper is there.
+    fn look(&self, l: &Launch, env: &[(String, String)], runs_on: &RunsOn, st: &mut Status) {
+        let (models, account) = probe(l, env).unwrap_or_default();
+        st.models = if models.is_empty() { fallback_models() } else { models };
+        *self.models.lock().unwrap() = st.models.clone();
+        match account.map(|a| runs_on.check(&a)) {
+            Some(Ok(())) => st.runs_on = Some(runs_on.name()),
+            Some(Err(why)) => (st.error, st.hint) = (Some(why), Some("account")),
+            None => {}
         }
         if self.uses_sdk() && !self.helper_exe.is_file() {
             let f = helper_failure("is missing from Inkwell's folder");
             (st.error, st.hint) = (Some(f.message), f.hint);
         }
-        st
-    }
-
-    /// The model list (cached): asked of the CLI with a control request, which makes no API call.
-    fn models_for(&self, l: &Launch, env: &[(String, String)]) -> Vec<ModelInfo> {
-        if let Some((at, m)) = &*self.models.lock().unwrap() {
-            if at.elapsed() < MODELS_TTL && !m.is_empty() {
-                return m.clone();
-            }
-        }
-        let found = probe_models(l, env).unwrap_or_default();
-        let list = if found.is_empty() { fallback_models() } else { found };
-        *self.models.lock().unwrap() = Some((Instant::now(), list.clone()));
-        list
     }
 
     // ---- the child --------------------------------------------------------------------------
@@ -577,6 +654,7 @@ impl ClaudeProvider {
         model: Option<&str>,
         effort: Option<&str>,
         rev: u32,
+        runs_on: &RunsOn,
     ) -> Result<Arc<dyn Child>, Failure> {
         let _start = session.start.lock().unwrap();
         if session.closed.load(Ordering::SeqCst) {
@@ -586,7 +664,7 @@ impl ClaudeProvider {
         st.note_rev(rev);
         let sdk = self.uses_sdk();
         if let Some(r) = &st.running {
-            if r.proc.is_alive() && r.sdk == sdk && r.model.as_deref() == model && r.effort.as_deref() == effort {
+            if r.proc.is_alive() && r.sdk == sdk && r.runs_on == *runs_on && r.model.as_deref() == model && r.effort.as_deref() == effort {
                 return Ok(r.proc.clone());
             }
         }
@@ -597,9 +675,9 @@ impl ClaudeProvider {
         let Some(l) = self.launch() else {
             return Err(Failure::hinted("Claude Code is not installed.", "install"));
         };
-        if let Some(why) = self.forced() {
-            return Err(Failure::hinted(why, "env"));
-        }
+        let base = self.env_for_child();
+        let mut env = base.clone();
+        runs_on.add_to(&mut env).map_err(|why| Failure::hinted(why, "key"))?;
         // a new folder with a random name that only the owner can enter (see `private.rs`)
         let dir = private::private_dir_in(&std::env::temp_dir())
             .map_err(|e| Failure::new(format!("Could not prepare Claude: {e}")))?;
@@ -620,8 +698,7 @@ impl ClaudeProvider {
             let _ = std::fs::remove_dir_all(&dir);
             return Err(Failure::new(format!("Could not prepare Claude: {e}")));
         }
-        let env = self.env_for_child();
-        let autocompact = self.knows_autocompact(&l, &env);
+        let autocompact = self.knows_autocompact(&l, &base);
         let resume = st.session_id.as_deref();
         let started = if sdk {
             let start = json!({
@@ -649,6 +726,7 @@ impl ClaudeProvider {
                 st.running = Some(Running {
                     proc: proc.clone(),
                     sdk,
+                    runs_on: runs_on.clone(),
                     confirmed: false,
                     mcp,
                     dir,
@@ -665,8 +743,8 @@ impl ClaudeProvider {
         }
     }
 
-    /// Before a new child gets its first question: it is up, and it runs on the user's plan. False: cancelled.
-    fn confirm(&self, rx: &Receiver<Value>, proc: &Arc<dyn Child>, session: &Session) -> Result<bool, Failure> {
+    /// Before a new child gets its first question: it is up, and it runs on what the user chose. False: cancelled.
+    fn confirm(&self, rx: &Receiver<Value>, proc: &Arc<dyn Child>, session: &Session, runs_on: &RunsOn) -> Result<bool, Failure> {
         proc.send(&initialize_request());
         let deadline = Instant::now() + self.start_limit;
         let not_up = |why| match self.uses_sdk() {
@@ -683,7 +761,9 @@ impl ClaudeProvider {
             match rx.recv_timeout(Duration::from_millis(100)) {
                 // (an old CLI that says nothing about its account still does in the turn's init event)
                 Ok(m) if m["type"] == "control_response" => {
-                    key_in_use(m.pointer("/response/response/account/apiKeySource"))?;
+                    if let Some(a) = m.pointer("/response/response/account") {
+                        runs_on.check(a).map_err(|why| Failure::hinted(why, "account"))?;
+                    }
                     if let Some(r) = session.state.lock().unwrap().running.as_mut() {
                         r.confirmed = true;
                     }
@@ -726,15 +806,17 @@ impl ClaudeProvider {
         if session.cancel.load(Ordering::SeqCst) {
             return Ok(ChatEvent::Cancelled);
         }
-        if let Some(why) = self.forced() {
-            return Err(Failure::hinted(why, "env"));
+        let runs_on = self.runs_on();
+        // the user agreed to one destination for this text; a changed one is asked about again
+        if req.endpoint.as_deref() != runs_on.address() {
+            return Err(Failure::hinted("Where Claude sends this document has changed. Ask again to see where it goes.", "consent"));
         }
-        let known = self.models.lock().unwrap().as_ref().map(|(_, m)| m.clone()).unwrap_or_default();
+        let known = self.models.lock().unwrap().clone();
         let model = accepted_model(req.model.as_deref().unwrap_or(""), &known).map_err(Failure::new)?;
         let effort = req.effort.clone().filter(|e| !e.is_empty());
         let resumed = session.state.lock().unwrap().session_id.is_some();
         sink(ChatEvent::Status { phase: "connecting" });
-        let proc = self.ensure_child(session, model.as_deref(), effort.as_deref(), text.rev)?;
+        let proc = self.ensure_child(session, model.as_deref(), effort.as_deref(), text.rev, &runs_on)?;
         if session.cancel.load(Ordering::SeqCst) {
             return Ok(ChatEvent::Cancelled);
         }
@@ -786,7 +868,7 @@ impl ClaudeProvider {
             }
         }
         let confirmed = session.state.lock().unwrap().running.as_ref().is_some_and(|r| r.confirmed);
-        let ready = if confirmed { Ok(true) } else { self.confirm(&rx, &proc, session) };
+        let ready = if confirmed { Ok(true) } else { self.confirm(&rx, &proc, session, &runs_on) };
         let prep_ms = t0.elapsed().as_millis() as u64;
         let outcome = match ready {
             Err(f) => Err(f),
@@ -807,7 +889,7 @@ impl ClaudeProvider {
                 }
                 sink(ChatEvent::Status { phase: "thinking" });
                 if sent_ok {
-                    self.stream(&rx, &proc, session, &turn, t0, sink)
+                    self.stream(&rx, &proc, session, &turn, &runs_on, t0, sink)
                 } else {
                     Err(Failure::new("Claude Code stopped unexpectedly. Ask again to restart it."))
                 }
@@ -818,9 +900,11 @@ impl ClaudeProvider {
         let streamed = match outcome {
             Ok(Streamed::Interrupted) => return Ok(ChatEvent::Cancelled),
             Ok(Streamed::Completed(c)) => c,
-            Err(f) => {
+            Err(mut f) => {
+                // Claude Code's own words may repeat what an endpoint answered
+                f.message = runs_on.without_key(f.message);
                 // after these the child may still be writing the turn we gave up on
-                if matches!(f.hint, Some("dead" | "login" | "env" | "helper")) {
+                if matches!(f.hint, Some("dead" | "login" | "key" | "account" | "helper")) {
                     self.drop_child(session);
                 }
                 // a resumed conversation the CLI no longer has: the next question starts a new one
@@ -872,6 +956,7 @@ impl ClaudeProvider {
         proc: &Arc<dyn Child>,
         session: &Arc<Session>,
         turn: &Arc<ActiveTurn>,
+        runs_on: &RunsOn,
         t0: Instant,
         sink: &Sink,
     ) -> Result<Streamed, Failure> {
@@ -941,8 +1026,13 @@ impl ClaudeProvider {
                         if let Some(id) = msg.get("session_id").and_then(Value::as_str) {
                             session.state.lock().unwrap().session_id = Some(id.to_string());
                         }
-                        // OAuth reports "none"; any other source means something else would be billed
-                        key_in_use(msg.get("apiKeySource"))?;
+                        // said before the question as well (`confirm`), but an old CLI only says it here
+                        let source = msg.get("apiKeySource").and_then(Value::as_str);
+                        runs_on.check_key_source(source).map_err(|why| Failure::hinted(why, "account"))?;
+                    } else if msg.get("subtype").and_then(Value::as_str) == Some("api_retry") {
+                        if let Some(why) = runs_on.given_up(&msg) {
+                            return Err(Failure::hinted(why, "key"));
+                        }
                     }
                 }
                 "stream_event" => {
@@ -985,7 +1075,7 @@ impl ClaudeProvider {
                 "rate_limit_event" => {
                     limited = msg.pointer("/rate_limit_info/status").and_then(Value::as_str) == Some("rejected");
                 }
-                "result" => return finish(&msg, assistant_error.as_deref(), limited, cancelled(), first_ms),
+                "result" => return finish(&msg, runs_on, assistant_error.as_deref(), limited, cancelled(), first_ms),
                 _ => {}
             }
         }
@@ -1023,18 +1113,6 @@ fn closed(proc: &Arc<dyn Child>) -> Failure {
     Failure::hinted(message, "dead")
 }
 
-/// Refuses a `claude` that says it uses an API key.
-fn key_in_use(source: Option<&Value>) -> Result<(), Failure> {
-    match source.and_then(Value::as_str) {
-        None | Some("none" | "oauth") => Ok(()),
-        Some(_) => Err(Failure::hinted(
-            "Claude Code is set to use an API key, not your Claude plan. Inkwell only uses your plan (`claude login`), \
-             so it stopped.",
-            "env",
-        )),
-    }
-}
-
 /// `claude` answers this at once, without asking the model anything: its models and its account.
 fn initialize_request() -> Value {
     json!({ "type": "control_request", "request_id": "inkwell-init", "request": { "subtype": "initialize" } })
@@ -1045,7 +1123,14 @@ fn interrupt_request() -> Value {
 }
 
 /// The `result` event of a turn: its answer, or why there is none.
-fn finish(r: &Value, assistant_error: Option<&str>, limited: bool, cancelled: bool, first_ms: Option<u64>) -> Result<Streamed, Failure> {
+fn finish(
+    r: &Value,
+    runs_on: &RunsOn,
+    assistant_error: Option<&str>,
+    limited: bool,
+    cancelled: bool,
+    first_ms: Option<u64>,
+) -> Result<Streamed, Failure> {
     let is_error = r.get("is_error").and_then(Value::as_bool).unwrap_or(false);
     let subtype = r.get("subtype").and_then(Value::as_str).unwrap_or_default();
     let result = r.get("result").and_then(Value::as_str).unwrap_or_default();
@@ -1055,10 +1140,7 @@ fn finish(r: &Value, assistant_error: Option<&str>, limited: bool, cancelled: bo
     if is_error || subtype.starts_with("error") {
         let lower = result.to_ascii_lowercase();
         if assistant_error == Some("authentication_failed") || lower.contains("not logged in") || lower.contains("/login") {
-            return Err(Failure::hinted(
-                "You are not signed in to Claude. Run `claude login` in a terminal, then try again.",
-                "login",
-            ));
+            return Err(Failure::hinted(runs_on.refused(), if *runs_on == RunsOn::Subscription { "login" } else { "key" }));
         }
         if limited
             || matches!(assistant_error, Some("rate_limit"))
@@ -1067,7 +1149,7 @@ fn finish(r: &Value, assistant_error: Option<&str>, limited: bool, cancelled: bo
             || lower.contains("rate limit")
         {
             let tail = if result.trim().is_empty() { String::new() } else { format!(" {}", result.trim()) };
-            return Err(Failure::hinted(format!("Your Claude usage limit is reached.{tail}"), "limit"));
+            return Err(Failure::hinted(format!("{}{tail}", runs_on.limit()), "limit"));
         }
         let message = if result.trim().is_empty() { "The request failed.".to_string() } else { result.trim().to_string() };
         return Err(Failure::new(message));
@@ -1132,8 +1214,8 @@ fn run_capture(l: &Launch, extra: &[&str], env: &[(String, String)], limit: Dura
     }
 }
 
-/// The CLI's own model list, from a short-lived child answering the `initialize` control request.
-fn probe_models(l: &Launch, env: &[(String, String)]) -> Option<Vec<ModelInfo>> {
+/// The CLI's own model list and account, from a short-lived child answering the `initialize` control request.
+fn probe(l: &Launch, env: &[(String, String)]) -> Option<(Vec<ModelInfo>, Option<Value>)> {
     let dir = std::env::temp_dir();
     let mut args = l.args.clone();
     args.extend(
@@ -1157,12 +1239,13 @@ fn probe_models(l: &Launch, env: &[(String, String)]) -> Option<Vec<ModelInfo>> 
     );
     let (proc, rx) = Proc::spawn(&l.program, &args, env, &dir).ok()?;
     proc.send(&initialize_request());
-    let deadline = Instant::now() + Duration::from_secs(15);
+    let deadline = Instant::now() + START_LIMIT; // (with an API key and no network it takes 18 s)
     let mut out = None;
     while let Some(left) = deadline.checked_duration_since(Instant::now()) {
         match rx.recv_timeout(left) {
             Ok(m) if m.get("type").and_then(Value::as_str) == Some("control_response") => {
-                out = m.pointer("/response/response/models").map(models_in);
+                let r = &m["response"]["response"];
+                out = Some((models_in(&r["models"]), r.get("account").cloned()));
                 break;
             }
             Ok(m) if m.get("type").and_then(Value::as_str) == Some(CLOSED) => break,
@@ -1246,6 +1329,11 @@ impl Provider for ClaudeProvider {
                 };
                 *session.turn.lock().unwrap() = None;
                 session.approvals.lock().unwrap().clear();
+                // the choice changed meanwhile, or its key was removed: this one must not keep it (see `choose`)
+                let now = me.runs_on();
+                if session.state.lock().unwrap().running.as_ref().is_some_and(|r| r.runs_on != now) {
+                    me.drop_child(&session);
+                }
                 session.busy.store(false, Ordering::SeqCst);
                 sink(ev);
             })

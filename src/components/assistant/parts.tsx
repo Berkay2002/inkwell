@@ -1,5 +1,5 @@
 import { type ReactNode, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { type Citation, PROVIDERS, PROVIDER_NAMES, type ProviderId } from "../../lib/ai";
+import { type Citation, type ClaudeSetup, PROVIDERS, PROVIDER_NAMES, type ProviderId, endpointOf } from "../../lib/ai";
 import { type Msg, type StatusEntry, pickOf, providerOf, readViewerSelection, useAi } from "../../lib/aiStore";
 import type { DocState } from "../../store";
 import { isVerified } from "../../lib/activity";
@@ -18,11 +18,31 @@ const phaseText = (provider: ProviderId, phase: string): string =>
       ? `Connecting to ${PROVIDER_NAMES[provider]}…`
       : "Thinking…";
 
-/** What the user is told about whose subscription pays and where the text goes. */
-export const PROVIDER_NOTE: Record<ProviderId, string> = {
-  codex: "Uses your ChatGPT login through Codex.",
-  claude: "Uses your Claude Code login; usage counts against your Claude plan.",
-};
+/** What the user is told about who pays and where the text goes. */
+const providerNote = (p: ProviderId, claude: ClaudeSetup | null): string =>
+  p === "codex"
+    ? "Uses your ChatGPT login through Codex."
+    : claude?.runsOn === "key"
+      ? "Uses your API key through Claude Code; usage is billed to the key."
+      : endpointOf(claude)
+        ? `Goes through Claude Code to ${endpointOf(claude)}, not to Anthropic.`
+        : "Uses your Claude Code login; usage counts against your Claude plan.";
+
+/** What Claude runs on, as Claude Code itself reports it, short enough for the pill. */
+function useRunsOn(): string | null {
+  const status = useAi((s) => s.statuses.claude);
+  const address = useAi((s) => s.claude?.endpoint?.address);
+  const on = typeof status === "object" && status ? status.runsOn : null;
+  if (!on) return null;
+  return on === "subscription" ? "Subscription" : on === "key" ? "API key" : address ? new URL(address).host : "Endpoint";
+}
+
+/** The same for the command bar, whose pill only comes with an answer. */
+export function RunsOn({ doc }: { doc: number }) {
+  const claude = useAi((s) => providerOf(s, doc) === "claude");
+  const on = useRunsOn();
+  return claude && on ? <span className="ax-pill-on in-bar" title={`Claude runs on: ${on}`}>{on}</span> : null;
+}
 
 const CLAUDE_INSTALL_URL = "https://docs.claude.com/en/docs/claude-code/setup";
 
@@ -161,6 +181,7 @@ function ProviderItems({ doc, after }: { doc: number; after?: () => void }) {
   const statuses = useAi((s) => s.statuses);
   const busy = useAi((s) => !!s.chats[doc]?.messages.some((m) => m.state === "streaming"));
   const hasMsgs = useAi((s) => (s.chats[doc]?.messages.length ?? 0) > 0);
+  const claude = useAi((s) => s.claude);
   return (
     <>
       <div className="ax-pop-label">Assistant</div>
@@ -186,7 +207,7 @@ function ProviderItems({ doc, after }: { doc: number; after?: () => void }) {
         );
       })}
       <p className="ax-pop-note">
-        {PROVIDER_NOTE[provider]}
+        {providerNote(provider, claude)}
         {hasMsgs ? " Switching starts a new chat." : ""}
       </p>
       {provider === "claude" && (
@@ -206,12 +227,17 @@ function ProviderItems({ doc, after }: { doc: number; after?: () => void }) {
 /** The provider in a pill next to the title. */
 export function ProviderPicker({ doc, up = false }: { doc: number; up?: boolean }) {
   const provider = useAi((s) => providerOf(s, doc));
+  const runsOn = useRunsOn();
+  const on = provider === "claude" ? runsOn : null;
   const { open, setOpen, ref } = usePop();
   return (
     <div className="ax-pop-wrap" ref={ref}>
-      <button className="ax-pill" title="Which assistant answers" aria-expanded={open} onClick={() => setOpen(!open)}>
+      <button className="ax-pill" title={on ? `Which assistant answers. Claude runs on: ${on}` : "Which assistant answers"} aria-expanded={open} onClick={() => setOpen(!open)}>
         <ProviderMark provider={provider} size={14} />
-        <span className="ax-pill-text">{PROVIDER_NAMES[provider]}</span>
+        <span className="ax-pill-text">
+          {PROVIDER_NAMES[provider]}
+          {on && <span className="ax-pill-on"> · {on}</span>}
+        </span>
         <Glyph name="down" size={13} />
       </button>
       {open && (
@@ -289,6 +315,11 @@ export function Gate({ doc }: { doc: number }) {
             <h3>The Claude Agent SDK can’t start</h3>
             <p>{status.error}</p>
           </>
+        ) : status.hint ? (
+          <>
+            <h3>{status.hint === "key" ? "Claude has no key to run on" : "Claude runs on something you did not choose"}</h3>
+            <p>{status.error}</p>
+          </>
         ) : !status.installed ? (
           provider === "claude" ? (
             <>
@@ -333,7 +364,7 @@ export function Gate({ doc }: { doc: number }) {
         )}
         {status.error && !status.hint && <p className="dim small">{status.error}</p>}
         <div className="ax-row">
-          {status.hint === "helper" && <UseClaudeCode />}
+          {status.hint === "helper" ? <UseClaudeCode /> : status.hint && <OpenClaudeSettings />}
           <button className="ax-btn primary" onClick={() => useAi.getState().refreshStatus(provider)}>
             Check again
           </button>
@@ -343,6 +374,14 @@ export function Gate({ doc }: { doc: number }) {
         </div>
       </div>
     </div>
+  );
+}
+
+function OpenClaudeSettings() {
+  return (
+    <button className="ax-btn" onClick={() => useAi.getState().openClaudeSettings(true)}>
+      Claude settings
+    </button>
   );
 }
 
@@ -411,6 +450,8 @@ function ClaudePath({ value }: { value: string | null }) {
 
 export function Consent({ doc }: { doc: number }) {
   const provider = useAi((s) => providerOf(s, doc));
+  const claude = useAi((s) => s.claude);
+  const address = endpointOf(claude);
   return (
     <div className="ax-body">
       <div className="ax-card">
@@ -419,10 +460,15 @@ export function Consent({ doc }: { doc: number }) {
         </div>
         {provider === "claude" ? (
           <>
-            <h3>Send this document to Anthropic?</h3>
+            <h3 style={{ overflowWrap: "anywhere" }}>Send this document to {address ?? "Anthropic"}?</h3>
             <p>
-              To answer, Inkwell sends the relevant text of this document (and your questions) to Claude through your
-              Claude Code login. It counts against your Claude plan. Claude Code keeps its own transcript of the chat on
+              To answer, Inkwell sends the relevant text of this document (and your questions){" "}
+              {address
+                ? "through Claude Code to this address, which you chose in the Claude settings, and not to Anthropic. Whoever runs it can read them."
+                : claude?.runsOn === "key"
+                  ? "to Claude through Claude Code. It is billed to your API key."
+                  : "to Claude through your Claude Code login. It counts against your Claude plan."}{" "}
+              Claude Code keeps its own transcript of the chat on
               this computer (~/.claude/projects).
             </p>
           </>
@@ -639,6 +685,7 @@ export function Answer({ doc, m, variant, isLast }: { doc: DocState; m: Msg; var
             Check {PROVIDER_NAMES[provider]} again
           </button>
         )}
+        {(m.hint === "key" || m.hint === "account") && <OpenClaudeSettings />}
         {sdk && (m.hint === "helper" || m.hint === "dead") && <UseClaudeCode />}
       </div>
     );

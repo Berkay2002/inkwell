@@ -1,32 +1,18 @@
 //! Finding the user's own `claude` and deciding what its environment may contain.
 //!
-//! Inkwell never touches Claude credentials. The child is the user's installed, unmodified Claude
-//! Code, signed in the way the user signed in (their subscription, through `claude login`). Two
-//! rules keep it that way and both live here, in pure functions the tests can drive:
+//! Inkwell never touches the Claude login. The child is the user's installed, unmodified Claude
+//! Code, signed in the way the user signed in (their subscription, through `claude login`).
 //!
-//! * a variable that would make Claude Code authenticate or route some other way (an API key, an
-//!   auth token, another base URL, a pasted OAuth token, a cloud provider switch) is never passed
-//!   on, and when the user's own environment sets one, Claude is refused with a message that names
-//!   it: the answer would not be billed to their Claude plan;
-//! * the child's environment is an allowlist: what a program needs to run on Windows (paths, the
-//!   profile folders, temp, proxy and CA settings), the config directory the user chose and the Git
-//!   Bash path Claude Code needs. Everything else is dropped, so an Inkwell started from a Claude Code
-//!   terminal does not pass on that session's ids and message socket, and nothing like
-//!   `NODE_OPTIONS`, a cloud key or another tool's token reaches the child.
+//! The child's environment is an allowlist: what a program needs to run on Windows (paths, the
+//! profile folders, temp, proxy and CA settings), the config directory the user chose and the Git
+//! Bash path Claude Code needs. Everything else is dropped, so an Inkwell started from a Claude Code
+//! terminal does not pass on that session's ids and message socket, and nothing like
+//! `NODE_OPTIONS`, a cloud key or another tool's token reaches the child. So a variable that would make
+//! Claude Code sign in or route some other way (an API key, an auth token, another address, a pasted OAuth
+//! token, a cloud provider switch) stays out too, and a user signed in with their subscription always runs
+//! on it. What the user chose instead in the settings comes from `runs_on.rs`, never from the environment.
 
 use std::path::{Path, PathBuf};
-
-/// Variables that carry or redirect authentication. Their presence refuses the provider.
-const FORCING: &[&str] = &[
-    "ANTHROPIC_API_KEY",
-    "ANTHROPIC_AUTH_TOKEN",
-    "ANTHROPIC_BASE_URL",
-    "ANTHROPIC_FOUNDRY_API_KEY",
-    "CLAUDE_CODE_OAUTH_TOKEN",
-];
-
-/// Switches to another backend (Bedrock, Vertex, Foundry); only a truthy value forces.
-const BACKEND_SWITCHES: &[&str] = &["CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY"];
 
 /// The two `CLAUDE*` variables that are the user's own settings for where things are.
 const KEEP: &[&str] = &["CLAUDE_CONFIG_DIR", "CLAUDE_CODE_GIT_BASH_PATH"];
@@ -76,37 +62,6 @@ const ALLOW: &[&str] = &[
     "REQUESTS_CA_BUNDLE",
     "CURL_CA_BUNDLE",
 ];
-
-fn truthy(v: &str) -> bool {
-    let v = v.trim().to_ascii_lowercase();
-    !(v.is_empty() || v == "0" || v == "false" || v == "no" || v == "off")
-}
-
-/// The names (never the values) of the variables in `vars` that force another authentication or
-/// backend. Empty when the environment leaves the user's Claude login in charge.
-pub fn forcing(vars: &[(String, String)]) -> Vec<String> {
-    let mut out: Vec<String> = Vec::new();
-    for (k, v) in vars {
-        let up = k.to_ascii_uppercase();
-        let hit = (FORCING.contains(&up.as_str()) && !v.trim().is_empty())
-            || (BACKEND_SWITCHES.contains(&up.as_str()) && truthy(v));
-        if hit && !out.contains(&up) {
-            out.push(up);
-        }
-    }
-    out.sort();
-    out
-}
-
-/// The sentence shown when `forcing` found something.
-pub fn refusal(names: &[String]) -> String {
-    format!(
-        "Your environment sets {}, which would make Claude Code use that instead of your Claude plan. \
-         Inkwell uses only the plan you sign in to with `claude login`, so it will not start Claude while \
-         that is set. Remove it (or start Inkwell without it) and try again.",
-        names.join(", ")
-    )
-}
 
 /// What a program needs to run on Linux and macOS (the variables of the profile, temp, the shell
 /// and the locale); `LC_*` and `XDG_*` are matched by prefix.
@@ -251,24 +206,6 @@ mod tests {
 
     fn vars(v: &[(&str, &str)]) -> Vec<(String, String)> {
         v.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
-    }
-
-    #[test]
-    fn auth_forcing_variables_are_found_by_name_only() {
-        let v = vars(&[
-            ("PATH", "C:\\x"),
-            ("anthropic_api_key", "sk-secret"),
-            ("ANTHROPIC_BASE_URL", "https://proxy.example"),
-            ("CLAUDE_CODE_OAUTH_TOKEN", "tok"),
-            ("CLAUDE_CODE_USE_BEDROCK", "1"),
-            ("CLAUDE_CODE_USE_VERTEX", "0"),
-            ("ANTHROPIC_AUTH_TOKEN", ""),
-        ]);
-        let f = forcing(&v);
-        assert_eq!(f, ["ANTHROPIC_API_KEY", "ANTHROPIC_BASE_URL", "CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CODE_USE_BEDROCK"]);
-        let msg = refusal(&f);
-        assert!(msg.contains("ANTHROPIC_API_KEY") && !msg.contains("sk-secret"), "{msg}");
-        assert!(forcing(&vars(&[("PATH", "x"), ("CLAUDE_CONFIG_DIR", "D:\\cfg")])).is_empty());
     }
 
     #[test]

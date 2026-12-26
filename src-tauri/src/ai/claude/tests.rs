@@ -240,6 +240,7 @@ fn ask_req(q: &str) -> AskRequest {
         current_page: Some(0),
         selection: None,
         permissions: Mode::Ask,
+        endpoint: None,
     }
 }
 
@@ -528,38 +529,282 @@ fn claude_session_and_credential_variables_never_reach_the_child() {
     assert!(env.contains(&"MCP_TOOL_TIMEOUT".to_string()));
 }
 
-#[test]
-fn a_forced_api_key_or_token_is_refused_and_nothing_is_started() {
-    for var in ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL", "CLAUDE_CODE_OAUTH_TOKEN"] {
-        let r = rig_with("ok", Duration::from_secs(15), &[(var, "sk-very-secret")]);
-        let ev = r.run(ask_req("hi?"), contract());
-        match ev.last().unwrap() {
-            ChatEvent::Error { message, hint } => {
-                assert_eq!(hint.as_deref(), Some("env"));
-                assert!(message.contains(var), "{message}");
-                assert!(!message.contains("sk-very-secret"), "the value must never be printed");
-            }
-            e => panic!("{var}: {e:?}"),
-        }
-        assert!(r.spawns().is_empty(), "{var}: no child may start");
-        let st = r.p.status();
-        assert!(st.installed && !st.logged_in);
-        assert!(st.error.as_deref().is_some_and(|e| e.contains(var) && !e.contains("sk-very-secret")), "{st:?}");
-        assert!(r.spawns().is_empty(), "status must not start it either");
+// ---- what it runs on -----------------------------------------------------------------------------------
+
+/// Stands in for the Windows Credential Manager.
+#[derive(Default)]
+struct TestKeys(Mutex<HashMap<bool, Secret>>);
+
+impl Keys for TestKeys {
+    fn get(&self, of: RunsOnName) -> Option<Secret> {
+        self.0.lock().unwrap().get(&(of == RunsOnName::Key)).cloned()
+    }
+    fn set(&self, of: RunsOnName, key: Option<&Secret>) -> Result<(), String> {
+        let mut g = self.0.lock().unwrap();
+        match key {
+            Some(k) => g.insert(of == RunsOnName::Key, k.clone()),
+            None => g.remove(&(of == RunsOnName::Key)),
+        };
+        Ok(())
+    }
+}
+
+/// What lies in the environment of someone who also works with keys.
+const LYING_AROUND: [(&str, &str); 5] = [
+    ("ANTHROPIC_API_KEY", "sk-lying-around"),
+    ("ANTHROPIC_AUTH_TOKEN", "sk-lying-around"),
+    ("ANTHROPIC_BASE_URL", "https://elsewhere.example"),
+    ("CLAUDE_CODE_OAUTH_TOKEN", "sk-lying-around"),
+    ("CLAUDE_CODE_USE_BEDROCK", "1"),
+];
+
+fn env_names(spawn: &Value) -> Vec<&str> {
+    spawn["env"].as_array().unwrap().iter().map(|e| e.as_str().unwrap()).collect()
+}
+
+fn error_of(ev: &[ChatEvent]) -> (&str, &str) {
+    match ev.last().unwrap() {
+        ChatEvent::Error { message, hint } => (message, hint.as_deref().unwrap_or_default()),
+        e => panic!("{e:?}"),
+    }
+}
+
+impl Rig {
+    /// Whether the fake was handed a question.
+    fn asked(&self) -> bool {
+        std::fs::read_to_string(format!("{}.trace", self.log.display())).unwrap_or_default().contains("in user/")
+    }
+
+    /// Everything the fake wrote down, for a key that must not be in it.
+    fn written(&self) -> String {
+        [self.log.display().to_string(), format!("{}.trace", self.log.display())].map(|f| std::fs::read_to_string(f).unwrap_or_default()).concat()
     }
 }
 
 #[test]
-fn an_init_event_that_names_an_api_key_source_stops_the_turn() {
+fn a_subscription_is_used_whatever_lies_in_the_environment() {
+    let r = rig_with("ok", Duration::from_secs(15), &LYING_AROUND);
+    let st = r.p.status();
+    assert!(st.logged_in && st.error.is_none() && st.runs_on == Some(RunsOnName::Subscription), "{st:?}");
+    done(&r.run(ask_req("hi?"), contract()));
+    for s in r.spawns() {
+        assert!(!env_names(&s).iter().any(|k| LYING_AROUND.iter().any(|(l, _)| l.eq_ignore_ascii_case(k))), "{s}");
+    }
+}
+
+/// The two moments a silent change to a key would be handy, and must not happen.
+#[test]
+fn a_reached_limit_or_a_lost_sign_in_stops_instead_of_using_a_key() {
+    for (mode, hint, says) in [("limit", "limit", "usage limit"), ("loggedout", "login", "claude login")] {
+        let mut r = rig_with(mode, Duration::from_secs(15), &LYING_AROUND);
+        Arc::get_mut(&mut r.p).unwrap().keys = Box::<TestKeys>::default();
+        // even one that is kept, while the subscription is chosen
+        r.p.keys.set(RunsOnName::Key, Some(&Secret::new("sk-kept".into()).unwrap())).unwrap();
+        let ev = r.run(ask_req("hi?"), contract());
+        let (message, got) = error_of(&ev);
+        assert!(got == hint && message.contains(says), "{message}");
+        assert_eq!(r.chats().len(), 1, "it is not tried another way");
+        assert!(!env_names(&r.chats()[0]).contains(&"ANTHROPIC_API_KEY"));
+    }
+}
+
+#[test]
+fn a_key_that_was_not_chosen_stops_before_the_question_is_sent() {
     let r = rig("apikey");
     let ev = r.run(ask_req("hi?"), contract());
-    match ev.last().unwrap() {
-        ChatEvent::Error { message, hint } => {
-            assert_eq!(hint.as_deref(), Some("env"));
-            assert!(message.contains("API key"), "{message}");
+    let (message, hint) = error_of(&ev);
+    assert!(hint == "account" && message.contains("/login managed key"), "{message}");
+    assert!(!r.asked(), "the question must not be sent");
+    let st = r.p.status();
+    assert!(st.hint == Some("account") && st.runs_on.is_none(), "{st:?}");
+}
+
+#[test]
+fn an_init_event_that_names_an_api_key_source_stops_the_turn() {
+    let r = rig("apikey-late");
+    assert_eq!(error_of(&r.run(ask_req("hi?"), contract())).1, "account");
+}
+
+fn key_rig(mode: &str) -> Rig {
+    let mut r = rig_with(mode, Duration::from_secs(15), &LYING_AROUND);
+    Arc::get_mut(&mut r.p).unwrap().keys = Box::<TestKeys>::default();
+    r
+}
+
+#[test]
+fn a_chosen_key_reaches_only_the_environment_of_claude_and_goes_when_it_is_removed() {
+    let r = key_rig("ok");
+    done(&r.run(ask_req("one?"), contract()));
+    r.p.use_key(" sk-made-up ".into()).unwrap();
+    assert!(r.pid().is_none(), "the one on the subscription has ended");
+    assert_eq!(r.p.status().runs_on, Some(RunsOnName::Key));
+    done(&r.run(ask_req("two?"), contract()));
+    let second = r.chats().pop().unwrap();
+    assert!(env_names(&second).contains(&"ANTHROPIC_API_KEY") && !env_names(&second).contains(&"ANTHROPIC_BASE_URL"));
+    assert_eq!(after(&args_of(&second), "--resume").as_deref(), Some(SESSION), "the conversation goes on");
+    assert!(!r.written().contains("sk-made-up"));
+    // what goes into claude.json
+    let kept = serde_json::to_string(&r.p.choice()).unwrap();
+    assert_eq!(kept, r#"{"runsOn":"key","endpoint":null}"#);
+
+    let n = r.spawns().len();
+    r.p.remove_key(RunsOnName::Key).unwrap();
+    assert!(r.pid().is_none(), "no program holds the removed key");
+    assert_eq!(error_of(&r.run(ask_req("three?"), contract())).1, "key");
+    assert_eq!(r.spawns().len(), n, "and nothing runs without it, on the subscription either");
+    assert_eq!(r.p.status().hint, Some("key"));
+
+    r.p.choose(Choice::default()).unwrap();
+    done(&r.run(ask_req("four?"), contract()));
+    assert!(!env_names(&r.chats().pop().unwrap()).contains(&"ANTHROPIC_API_KEY"));
+}
+
+/// An endpoint on 127.0.0.1: answers every request with `status` and keeps what it was sent.
+fn endpoint(status: u16) -> (String, Arc<Mutex<Vec<String>>>) {
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let (address, got) = (format!("http://{}", l.local_addr().unwrap()), Arc::new(Mutex::new(Vec::new())));
+    let g = got.clone();
+    std::thread::spawn(move || {
+        for s in l.incoming() {
+            let Ok(mut s) = s else { return };
+            let g = g.clone();
+            std::thread::spawn(move || {
+                let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+                let (mut req, mut buf) = (Vec::new(), [0u8; 65536]);
+                // the head, then as much as it announces
+                loop {
+                    let text = String::from_utf8_lossy(&req).to_ascii_lowercase();
+                    if let Some(i) = text.find("\r\n\r\n") {
+                        let len = text.split("content-length: ").nth(1).and_then(|t| t.lines().next()?.trim().parse().ok()).unwrap_or(0);
+                        if req.len() >= i + 4 + len {
+                            break;
+                        }
+                    }
+                    match s.read(&mut buf) {
+                        Ok(n) if n > 0 => req.extend_from_slice(&buf[..n]),
+                        _ => break,
+                    }
+                }
+                let req = String::from_utf8_lossy(&req).into_owned();
+                let key = req.lines().find(|l| l.to_ascii_lowercase().starts_with("x-api-key:") || l.to_ascii_lowercase().starts_with("authorization:"));
+                let body = if status == 200 { ANSWER.to_string() } else { format!("{{\"error\":\"no good: {}\"}}", key.unwrap_or_default()) };
+                g.lock().unwrap().push(req);
+                let kind = if status == 200 { "text/event-stream" } else { "application/json" };
+                let _ = write!(s, "HTTP/1.1 {status} X\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+            });
         }
-        e => panic!("{e:?}"),
+    });
+    (address, got)
+}
+
+/// The smallest answer the real Claude Code takes from an API.
+const ANSWER: &str = concat!(
+    "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"m\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"x\",\"content\":[],\"stop_reason\":null,\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}}\n\n",
+    "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+    "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Hello.\"}}\n\n",
+    "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+    "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":1}}\n\n",
+    "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
+);
+
+fn ask_at(address: &str) -> AskRequest {
+    AskRequest { endpoint: Some(address.into()), ..ask_req("hi?") }
+}
+
+#[test]
+fn an_endpoint_gets_the_question_with_its_own_key_once_the_user_agreed_to_that_address() {
+    let r = key_rig("ok");
+    for (token, header) in [(false, "x-api-key: made-up-key"), (true, "authorization: bearer made-up-key")] {
+        let (address, got) = endpoint(200);
+        assert!(r.p.use_endpoint(&address, token, None).is_err(), "a key belongs to one address");
+        r.p.use_endpoint(&format!("{address}/"), token, Some("made-up-key".into())).unwrap();
+        assert_eq!(r.p.status().runs_on, Some(RunsOnName::Endpoint));
+        // agreed to Anthropic, or to another address
+        for old in [ask_req("hi?"), ask_at("https://elsewhere.example")] {
+            assert_eq!(error_of(&r.run(old, contract())).1, "consent");
+        }
+        assert!(got.lock().unwrap().is_empty());
+        done(&r.run(ask_at(&address), contract()));
+        let got = got.lock().unwrap();
+        assert!(got.len() == 1 && got[0].to_ascii_lowercase().contains(header), "{got:?}");
+        assert!(!r.written().contains("made-up-key"));
     }
+    // and back: a yes to an address is not a yes to Anthropic
+    let address = r.p.choice().endpoint.unwrap().address;
+    r.p.choose(Choice { runs_on: RunsOnName::Subscription, ..r.p.choice() }).unwrap();
+    assert_eq!(error_of(&r.run(ask_at(&address), contract())).1, "consent");
+    done(&r.run(ask_req("hi?"), contract()));
+}
+
+#[test]
+fn an_endpoint_that_fails_is_named_at_once_and_nothing_else_is_tried() {
+    let r = key_rig("ok");
+    let closed = {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        format!("http://{}", l.local_addr().unwrap())
+    };
+    // refused, no answer, and an error in the endpoint's own words (which repeat the key)
+    for (address, says) in [(endpoint(401).0, "refused its key"), (closed, "does not answer"), (endpoint(400).0, "no good")] {
+        r.p.use_endpoint(&address, true, Some("made-up-key".into())).unwrap();
+        let n = r.chats().len();
+        let ev = r.run(ask_at(&address), contract());
+        let (message, _) = error_of(&ev);
+        assert!(message.contains(says) && !message.contains("made-up-key"), "{message}");
+        assert!(says == "no good" || message.contains(&address), "{message}");
+        assert_eq!(r.chats().len(), n + 1);
+        assert_eq!(r.p.choice().runs_on, RunsOnName::Endpoint);
+    }
+}
+
+/// The installed Claude Code itself, in an empty profile with a made-up login, against the endpoint above. Nothing
+/// of the user's is involved and nothing leaves this computer: whatever else it wants to reach is sent to a proxy
+/// that is not there. `INKWELL_CLAUDE_HELPER` runs it through the Agent SDK.
+#[test]
+#[ignore = "uses the installed Claude Code (not the user's sign-in)"]
+fn the_real_claude_sends_an_endpoint_only_its_own_key() {
+    let home = std::env::temp_dir().join(format!("inkwell-made-up-profile-{}", std::process::id()));
+    std::fs::create_dir_all(&home).unwrap();
+    let login = json!({ "claudeAiOauth": { "accessToken": "sk-ant-oat01-MADEUPLOGIN", "refreshToken": "sk-ant-ort01-MADEUPLOGIN",
+        "expiresAt": 4102444800000u64, "scopes": ["user:inference", "user:profile"], "subscriptionType": "max" } });
+    std::fs::write(home.join(".credentials.json"), login.to_string()).unwrap();
+    let h = home.to_str().unwrap();
+    let mut env = env_with(&LYING_AROUND);
+    env.retain(|(k, _)| k != "HOME" && k != "USERPROFILE");
+    for k in ["HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "CLAUDE_CONFIG_DIR"] {
+        env.push((k.into(), h.into()));
+    }
+    for k in ["HTTPS_PROXY", "HTTP_PROXY"] {
+        env.push((k.into(), "http://127.0.0.1:9".into()));
+    }
+    let launch = Launch { program: exe::resolve(None).expect("claude"), args: Vec::new() };
+    let mut p = ClaudeProvider::with_launch(Arc::new(RwLock::new(tools::builtin())), launch, env, Duration::from_secs(30));
+    let m = Arc::get_mut(&mut p).unwrap();
+    m.keys = Box::<TestKeys>::default();
+    if let Some(helper) = std::env::var_os("INKWELL_CLAUDE_HELPER") {
+        m.helper_exe = helper.into();
+        m.use_sdk(true);
+    }
+    let r = Rig { p, log: log_file("real") };
+    for (token, header) in [(false, "x-api-key: made-up-key"), (true, "authorization: bearer made-up-key")] {
+        let (address, got) = endpoint(200);
+        r.p.use_endpoint(&address, token, Some("made-up-key".into())).unwrap();
+        assert_eq!(r.p.status().runs_on, Some(RunsOnName::Endpoint));
+        let ev = r.run(ask_at(&address), contract());
+        assert!(matches!(ev.last(), Some(ChatEvent::Done { answer, .. }) if answer == "Hello."), "{ev:?}");
+        let got = got.lock().unwrap();
+        assert!(!got.is_empty() && got.iter().all(|g| g.to_ascii_lowercase().contains(header) && !g.contains("MADEUPLOGIN")), "{got:?}");
+        assert!(got.iter().all(|g| !g.contains("sk-lying-around")));
+        eprintln!("token {token}: {} request(s), only with the endpoint's own key", got.len());
+
+        let (address, _) = endpoint(401);
+        r.p.use_endpoint(&address, token, Some("made-up-key".into())).unwrap();
+        let t = Instant::now();
+        assert!(error_of(&r.run(ask_at(&address), contract())).0.contains("refused its key"));
+        eprintln!("refused key said after {} ms", t.elapsed().as_millis());
+    }
+    r.p.close_doc(DOC);
+    std::thread::sleep(Duration::from_secs(1));
+    let _ = std::fs::remove_dir_all(&home);
 }
 
 // ---- status ---------------------------------------------------------------------------------------
@@ -1202,6 +1447,7 @@ fn live_both_ways_in_one_conversation() {
         let st = r.p.status();
         let ev = r.run(AskRequest { model: Some("haiku".into()), effort: Some("medium".into()), ..ask_req(q) }, contract());
         let ChatEvent::Done { answer, first_token_ms, .. } = done(&ev) else { unreachable!() };
-        eprintln!("sdk {sdk}: plan {:?}, first word {first_token_ms:?} ms: {answer}", st.plan);
+        assert_eq!(st.runs_on, Some(RunsOnName::Subscription));
+        eprintln!("sdk {sdk}: claude reports the subscription, plan {:?}, first word {first_token_ms:?} ms: {answer}", st.plan);
     }
 }

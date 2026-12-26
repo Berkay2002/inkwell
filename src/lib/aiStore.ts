@@ -64,8 +64,13 @@ export const providerOf = (s: { chats: Record<number, Chat>; settings: AiSetting
 export const pickOf = (st: AiSettings, p: ProviderId): { model: string | null; effort: string | null } =>
   p === "claude" ? { model: st.claudeModel, effort: st.claudeEffort } : { model: st.model, effort: st.effort };
 
-/** Whether the user already agreed to send text to this provider's company. */
-export const consentOf = (st: AiSettings, p: ProviderId) => (p === "claude" ? st.claudeConsent : st.consent);
+/** Whether the user already agreed to send text to where this provider sends it: its company, or the address the
+ *  user chose for Claude. */
+export const consentOf = (st: AiSettings, p: ProviderId, claude: ClaudeSetup | null) => {
+  if (p !== "claude") return st.consent;
+  const address = ai.endpointOf(claude);
+  return address ? st.claudeEndpointConsent === address : st.claudeConsent;
+};
 
 export type StatusEntry = AiStatus | "loading" | null;
 
@@ -118,6 +123,11 @@ interface AiStore {
   openClaudeSettings: (open: boolean) => void;
   /** Runs Claude through the Agent SDK, or directly. Resolves to why it could not be saved, or null. */
   useClaudeSdk: (on: boolean) => Promise<string | null>;
+  /** What Claude runs on. Each resolves to why it was refused, or null. */
+  runClaudeOn: (on: ai.RunsOn) => Promise<string | null>;
+  useClaudeKey: (key: string) => Promise<string | null>;
+  useClaudeEndpoint: (address: string, token: boolean, key: string | null) => Promise<string | null>;
+  removeClaudeKey: (of: ai.RunsOn) => Promise<string | null>;
   /** Opens the file dialog for `claude`. Resolves to why a file was refused, or null (chosen or closed). */
   pickClaudePath: () => Promise<string | null>;
   clearClaudePath: () => void;
@@ -153,6 +163,9 @@ interface AiStore {
 }
 
 let msgId = 0;
+let statusAsks = 0;
+/** The last time each provider was asked for its status: an older answer is not shown. */
+const latest: Partial<Record<ProviderId, number>> = {};
 let markNonce = 0;
 const EMPTY_CHAT: Chat = { messages: [], prep: null };
 let pastId = 0;
@@ -235,6 +248,7 @@ export const useAi = create<AiStore>((set, get) => {
           currentPage: d.currentPage,
           selection: st.selection,
           permissions: st.settings.permissions,
+          endpoint: provider === "claude" ? ai.endpointOf(st.claude) : null,
         },
         provider,
         (e) => {
@@ -279,7 +293,7 @@ export const useAi = create<AiStore>((set, get) => {
               break;
             case "error":
               patchMsg(doc, bot.id, (m) => ({ ...m, activity: settle(m.activity), state: "error", error: e.message, hint: e.hint }));
-              if (e.hint === "login" || e.hint === "install") get().refreshStatus(provider);
+              if (["login", "install", "account", "key", "consent"].includes(e.hint ?? "")) get().refreshStatus(provider);
               break;
             case "cancelled":
               patchMsg(doc, bot.id, (m) => ({ ...m, activity: settle(m.activity), state: "cancelled" }));
@@ -324,6 +338,16 @@ export const useAi = create<AiStore>((set, get) => {
     return a != null ? providerOf(get(), a) : get().settings.provider;
   };
 
+  /** A change of the Claude settings, then what Claude itself says about it. */
+  const changeClaude = async (change: Promise<void>): Promise<string | null> => {
+    const error = await change.then(() => null, String);
+    latest.claude = ++statusAsks; // what it said, or is about to say, is about the old choice
+    set((s) => ({ statuses: { ...s.statuses, claude: undefined } }));
+    await get().loadClaude();
+    get().refreshStatus("claude");
+    return error;
+  };
+
   /** Scrolls the document to `page` and outlines `rects` there (`n` is the source badge lit, 0 = none). */
   const reveal = (doc: number, page: number, rects: Rect4[], n: number, msg?: number) => {
     held = null; // a real jump replaces whatever a hover had lit
@@ -364,7 +388,11 @@ export const useAi = create<AiStore>((set, get) => {
     refreshStatus: (provider) => {
       const p = provider ?? activeProvider();
       if (get().statuses[p] === "loading") return;
-      const put = (status: AiStatus | "loading") => set((s) => ({ statuses: { ...s.statuses, [p]: status } }));
+      const n = ++statusAsks;
+      latest[p] = n;
+      const put = (status: AiStatus | "loading") => {
+        if (latest[p] === n) set((s) => ({ statuses: { ...s.statuses, [p]: status } }));
+      };
       put("loading");
       ai.aiStatus(p).then(put, (e) =>
         put({ installed: true, loggedIn: false, account: null, plan: null, models: [], error: String(e) }),
@@ -377,11 +405,11 @@ export const useAi = create<AiStore>((set, get) => {
       set({ claudeSettings });
       if (claudeSettings) void get().loadClaude();
     },
-    useClaudeSdk: async (on) => {
-      const error = await ai.aiClaudeUseSdk(on).then(() => null, String);
-      get().refreshStatus("claude");
-      return error;
-    },
+    useClaudeSdk: (on) => changeClaude(ai.aiClaudeUseSdk(on)),
+    runClaudeOn: (on) => changeClaude(ai.aiClaudeRunOn(on)),
+    useClaudeKey: (key) => changeClaude(ai.aiClaudeUseKey(key)),
+    useClaudeEndpoint: (address, token, key) => changeClaude(ai.aiClaudeUseEndpoint(address, token, key)),
+    removeClaudeKey: (of) => changeClaude(ai.aiClaudeRemoveKey(of)),
 
     pickClaudePath: async () => {
       try {
@@ -431,7 +459,7 @@ export const useAi = create<AiStore>((set, get) => {
             : task.kind === "summarizePage"
               ? `Summarize page ${task.page + 1}`
               : `${task.action[0].toUpperCase()}${task.action.slice(1)} the selected text`);
-      if (!consentOf(get().settings, providerOf(get(), doc))) {
+      if (!consentOf(get().settings, providerOf(get(), doc), get().claude)) {
         set({ pending: { doc, task, label: text } });
         return;
       }
@@ -516,7 +544,8 @@ export const useAi = create<AiStore>((set, get) => {
     grantConsent: () => {
       const p = get().pending;
       const provider = p ? providerOf(get(), p.doc) : get().settings.provider;
-      get().setSettings(provider === "claude" ? { claudeConsent: true } : { consent: true });
+      const address = ai.endpointOf(get().claude);
+      get().setSettings(provider !== "claude" ? { consent: true } : address ? { claudeEndpointConsent: address } : { claudeConsent: true });
       set({ pending: null });
       if (p) run(p.doc, p.task, p.label);
     },

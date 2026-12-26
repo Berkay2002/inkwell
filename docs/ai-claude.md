@@ -10,12 +10,12 @@ as noise.
 
 ## What Inkwell does and does not do
 
-Hard line, enforced in `ai/claude/exe.rs` and covered by tests:
+Hard line, enforced in `ai/claude/exe.rs` and `ai/claude/runs_on.rs` and covered by tests:
 
 * never reads, copies, refreshes, stores or prints Claude credentials or tokens (the login stays
   where `claude login` put it; only the CLI touches it);
-* never sets `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, `ANTHROPIC_BASE_URL` or
-  `CLAUDE_CODE_OAUTH_TOKEN` for the child;
+* uses the user's Claude subscription. An API key or another address is used only when the user chose it in the
+  Claude settings ([below](#what-claude-runs-on)), never because it happens to be there and never as a way out;
 * the child's environment is an **allowlist**, not a filter: only the variables a Windows program
   needs (PATH, PATHEXT, SystemRoot, TEMP/TMP, USERPROFILE/HOME, APPDATA/LOCALAPPDATA, ProgramData,
   the ProgramFiles family, LANG/LC_ALL, the proxy and CA-bundle variables; on Linux and macOS also
@@ -23,9 +23,8 @@ Hard line, enforced in `ai/claude/exe.rs` and covered by tests:
   `CLAUDE_CODE_GIT_BASH_PATH` reach it. Every other variable of Inkwell's process, including any
   `CLAUDE*` / `ANTHROPIC*` one (an Inkwell started from a Claude Code terminal would pass on that
   session's ids and message socket) and every unrelated secret, stays out;
-* when the user's own environment sets one of the variables above (or switches to Bedrock / Vertex /
-  Foundry), Claude is **refused** with a message naming the variable (never its value): the answer
-  would not be billed to their Claude plan. Codex is unaffected;
+* so an API key, a token, another address or a cloud provider switch in the user's own environment does not reach Claude
+  either: a user who is signed in with a subscription runs on that, without a question;
 * never uses `--bare`, never modifies or bundles the binary. The executable is found, not shipped:
   the file the user picked, then `INKWELL_CLAUDE`, `PATH`, `%USERPROFILE%\.local\bin`, the npm global
   folder. An npm `claude.cmd` shim is resolved to the real `claude.exe` it starts; batch files are
@@ -38,7 +37,7 @@ Hard line, enforced in `ai/claude/exe.rs` and covered by tests:
   it. Nothing about it is in `localStorage` (a path saved there by an earlier build is ignored);
 * Claude Code writes its usual local session transcripts for a chat (under `~/.claude/projects`),
   as it does for any `claude -p` run, and Inkwell resumes a conversation from that id. Inkwell itself
-  persists nothing of the chat; only the path of a picked `claude` and how to run it are stored;
+  persists nothing of the chat; it stores only the Claude settings (`claude.json`, which never holds a key);
 * every value on the child's command line is attached to its flag (`--model=<id>`, `--effort=<level>`,
   `--resume=<uuid>`), the model id has to be one of the CLI's own list or plain letters, digits and
   `. _ - [ ]` that does not begin with a dash, and a conversation id has to be a UUID: the webview
@@ -76,10 +75,10 @@ claude -p --input-format stream-json --output-format stream-json --verbose --inc
   option. 100k is the smallest value the CLI accepts.
 * The child lives in a Job object with kill-on-close: it dies with Inkwell however Inkwell dies.
 * A new child is first asked for its account (`initialize`, answered in about 0.15 s without a model call). One that does
-  not answer within 30 s, or says it uses an API key, is stopped before the question is sent.
+  not answer within 30 s, or runs on anything but what the user chose, is stopped before the question is sent.
 * A turn is one `user` message on stdin; the `system/init` event at the start of every turn carries
-  the `session_id` (kept for `--resume` if the child has to be restarted) and `apiKeySource`. If
-  that says anything but `none` / OAuth, the turn is refused as above.
+  the `session_id` (kept for `--resume` if the child has to be restarted) and `apiKeySource`, which is held
+  against the choice once more.
 * Cancel: a `control_request` `interrupt`; the child stays alive and the turn ends as `Cancelled`.
   An interrupt not answered within 5 s kills the child (the next turn resumes with `--resume`).
 
@@ -93,7 +92,8 @@ claude -p --input-format stream-json --output-format stream-json --verbose --inc
 | `assistant` `tool_use` + the MCP `tools/call` | `Activity` (waiting / running / done / failed / rejected) |
 | `result` `success` | `Done` with the answer, citations, follow-ups, timings and `usage` |
 | `result` `error_during_execution` after an interrupt | `Cancelled` |
-| auth error, `rate_limit`, hung child, env refusal | `Error { hint: login / limit / dead / env }` |
+| auth error, `rate_limit`, hung child, a helper that fails | `Error { hint: login / limit / dead / helper }` |
+| no key, or a key or address that fails; Claude runs on something else; the destination changed | `Error { hint: key / account / consent }` |
 
 The answer contract is the same as Codex's: cited tasks answer with the JSON object of
 `text::CITE_RULES`, parsed tolerantly (code fences allowed), partial text streamed from the
@@ -123,7 +123,7 @@ something else) and the next question is prefixed with `text::CHANGED_NOTE`:
 ## Status and sign-in
 
 `status` runs `claude --version` and `claude auth status` (JSON on stdout), and asks for the model
-list with the `initialize` control request of a short-lived, tool-less child (cached for 10 min).
+list and the account with the `initialize` control request of a short-lived, tool-less child.
 Three states, all in the panel:
 
 * not installed: an install link (copyable) and "Choose claude.exe…" (the native file dialog; the
@@ -131,6 +131,8 @@ Three states, all in the panel:
 * not signed in: "Run `claude login` in a terminal" with a copy button; Inkwell never opens a login
   flow, never sees the password or token;
 * signed in: the plan type (`max`, `pro`, …) next to the provider name in the picker.
+
+With an API key or an endpoint there is no sign-in to ask about; the short-lived child then reports whether it runs on that.
 
 ## UI
 
@@ -148,8 +150,8 @@ Three states, all in the panel:
   plain text but not its logos; `providerMarks.tsx`) is on the toolbar toggle, the picker, its menu rows and the
   sign-in / consent cards.
   Screens (`scripts/provider-shots.mjs`, the real status of the installed CLI):
-* Consent is per provider: "Send this document to Anthropic?" for Claude, with the note
-  "Uses your Claude Code login; usage counts against your Claude plan."
+* Consent is per provider: "Send this document to Anthropic?" for Claude, or the address the user chose instead, with a
+  sentence on what pays for it.
 
 ## Tests
 
@@ -157,11 +159,43 @@ Three states, all in the panel:
 above): event mapping, streaming of the cited answer, a tool call through the MCP server with
 approve and deny, the missing bearer token, cancel (interrupt and the kill after an ignored
 interrupt), `--resume` with the id, a child that dies once, a hung child, credential variables
-stripped (and only the allowlist passed), a forced API key refused (`ANTHROPIC_API_KEY`, and
-`apiKeySource` reported by the CLI), not installed, not logged in, usage limit, a model id that
+stripped (and only the allowlist passed), the subscription used whatever key lies in the environment, a chosen key and
+an endpoint on 127.0.0.1 (used, removed, refused, not answering), a report that does not match the choice, not installed, not logged in, usage limit, a model id that
 looks like an option refused before a child starts, a non-UUID conversation id not resumed, a file
 that is not Claude Code (or not named like it, relative, or a network path) never chosen. The Codex tests are unchanged except the replaced
 "edited document gets a new thread" (see above). Frontend: `src/lib/aiStore.test.ts`.
+
+## What Claude runs on
+
+Three choices in the Claude settings, the same for both ways to run it (`ai/claude/runs_on.rs`):
+
+| Choice | What the child gets | What it must report |
+|---|---|---|
+| **Your Claude subscription** (default) | nothing | no key and no token |
+| **API key**, billed per use | `ANTHROPIC_API_KEY` | `apiKeySource` = `ANTHROPIC_API_KEY` |
+| **Another endpoint**, an address with its own key or token | `ANTHROPIC_BASE_URL`, and `ANTHROPIC_API_KEY` or `ANTHROPIC_AUTH_TOKEN` | the same, or `tokenSource` = `ANTHROPIC_AUTH_TOKEN` |
+
+* **Checked, not assumed.** Claude Code's answer to `initialize` names what it runs on. The panel shows that beside
+  "Claude", and a question is only sent when it matches the choice. (Claude Code does not report the address itself; that
+  it is used was checked with a server on 127.0.0.1.)
+* **Never one for another.** A reached limit, a lost sign-in, a refused key or an address that does not answer is said,
+  and nothing else is tried. With a key or an endpoint Inkwell says so at the first refusal, or after four tries without an
+  answer; Claude Code by itself would go on for minutes.
+* **The key** is pasted once, kept in the Windows Credential Manager ("Inkwell: ..."), and read for each question. It goes
+  into the environment of that `claude` only (with the Agent SDK: to the helper through its standard input). It is in no
+  settings file, log, message or command line, and does not come back to the window. "Remove key" deletes it and ends every
+  resting `claude` that has it; one that is answering ends after its answer.
+* **An address** must be https, or http on this computer, without a name, password or query in it. It always needs its own
+  key: with an address alone, Claude Code would send the user's subscription login there (seen with a made-up login). A kept
+  key is only used with the address it was entered for.
+* **Consent names the address** instead of Anthropic, and another address is asked about again. Rust checks that the address
+  the user agreed to is the one in use.
+* Not offered: Bedrock, Vertex, Foundry, a pasted `CLAUDE_CODE_OAUTH_TOKEN`, and model names of an endpoint's own. Claude Code
+  may still contact Anthropic for things of its own (a connection to api.anthropic.com was seen in every mode); the
+  question goes only to the address. Its transcript on this computer holds an endpoint's error messages word for word.
+
+`the_real_claude_sends_an_endpoint_only_its_own_key` (ignored by default) runs the installed Claude Code in an empty profile
+with a made-up login and key against a server on 127.0.0.1.
 
 ## Two ways to run it
 

@@ -1,8 +1,8 @@
 //! The AI assistant: chat, summaries and cited answers about an open document, powered by the
 //! user's own subscription through the locally logged-in CLI of their choice: Codex (ChatGPT,
-//! `codex app-server`) or Claude Code (`claude`, see `claude/`). No API keys; Inkwell itself keeps
-//! only the path of a `claude` the user picked and how to run it (Claude Code keeps its usual local session
-//! transcripts of a chat, as it does for any run). Text leaves the machine only on an explicit user
+//! `codex app-server`) or Claude Code (`claude`, see `claude/`). An API key for Claude is used only when the
+//! user chose that; it is kept by Windows. Inkwell itself keeps only the Claude settings (`claude.json`);
+//! Claude Code keeps its usual local session transcripts of a chat, as it does for any run. Text leaves the machine only on an explicit user
 //! action. `connect/` is the other direction: the user's own AI apps working in the open document.
 
 pub mod actions;
@@ -23,7 +23,7 @@ use crate::engine::{DocId, Engine, OutlineItem, pool::class};
 pub use chat::Assistant;
 use chat::{AskRequest, ChatEvent, Prepared, Status};
 pub use provider::{Hub, Provider, ProviderId};
-use claude::ClaudeProvider;
+use claude::{Choice, ClaudeProvider, RunsOnName};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -207,11 +207,24 @@ pub struct ClaudeSetup {
     path: Option<PathBuf>,
     /// Through the Agent SDK's helper instead of directly.
     sdk: bool,
+    /// What it runs on, without the key.
+    #[serde(flatten)]
+    choice: Choice,
+}
+
+/// The settings as the window shows them: also which keys are kept, never a key.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ClaudeSetupDto {
+    #[serde(flatten)]
+    setup: ClaudeSetup,
+    has_key: bool,
+    has_endpoint_key: bool,
 }
 
 impl ClaudeSetup {
     fn of(claude: &ClaudeProvider) -> Self {
-        Self { path: claude.executable(), sdk: claude.uses_sdk() }
+        Self { path: claude.executable(), sdk: claude.uses_sdk(), choice: claude.choice() }
     }
 }
 
@@ -238,14 +251,42 @@ pub fn restore_claude(app: &AppHandle, hub: &Hub) {
     let saved = claude_file(app).and_then(|f| std::fs::read(f).ok());
     let Some(s) = saved.and_then(|b| serde_json::from_slice::<ClaudeSetup>(&b).ok()) else { return };
     hub.claude().use_sdk(s.sdk);
+    let _ = hub.claude().choose(s.choice);
     if s.path.is_some_and(|p| !hub.claude().restore_executable(&p)) {
         let _ = save_claude(app, hub);
     }
 }
 
 #[tauri::command]
-pub fn ai_claude_setup(ai: Ai<'_>) -> ClaudeSetup {
-    ClaudeSetup::of(ai.claude())
+pub fn ai_claude_setup(ai: Ai<'_>) -> ClaudeSetupDto {
+    let c = ai.claude();
+    ClaudeSetupDto { setup: ClaudeSetup::of(c), has_key: c.has_key(RunsOnName::Key), has_endpoint_key: c.has_key(RunsOnName::Endpoint) }
+}
+
+/// What Claude runs on, among the choices that are already set up.
+#[tauri::command]
+pub fn ai_claude_run_on(app: AppHandle, ai: Ai<'_>, runs_on: RunsOnName) -> Result<(), String> {
+    ai.claude().choose(Choice { runs_on, ..ai.claude().choice() })?;
+    save_claude(&app, &ai)
+}
+
+/// Keeps the pasted API key in the Windows Credential Manager and runs on it.
+#[tauri::command]
+pub fn ai_claude_use_key(app: AppHandle, ai: Ai<'_>, key: String) -> Result<(), String> {
+    ai.claude().use_key(key)?;
+    save_claude(&app, &ai)
+}
+
+/// Runs on another endpoint; without `key`, with the one kept for that same address.
+#[tauri::command]
+pub fn ai_claude_use_endpoint(app: AppHandle, ai: Ai<'_>, address: String, token: bool, key: Option<String>) -> Result<(), String> {
+    ai.claude().use_endpoint(&address, token, key)?;
+    save_claude(&app, &ai)
+}
+
+#[tauri::command]
+pub fn ai_claude_remove_key(ai: Ai<'_>, of: RunsOnName) -> Result<(), String> {
+    ai.claude().remove_key(of)
 }
 
 /// Claude Code directly, or through the Claude Agent SDK. An open chat goes on from its next question.
@@ -288,4 +329,17 @@ pub fn ai_clear_claude_path(app: AppHandle, ai: Ai<'_>) -> Result<(), String> {
 pub async fn ai_close(ai: Ai<'_>, doc: DocId) -> Result<(), String> {
     let ai = ai.inner().clone();
     off_thread(move || ai.close_doc(doc)).await
+}
+
+#[cfg(test)]
+mod claude_file_tests {
+    use super::*;
+
+    #[test]
+    fn a_file_from_before_the_choices_still_loads_and_runs_on_the_subscription() {
+        let old: ClaudeSetup = serde_json::from_str(r#"{"path":"C:\\tools\\claude.exe"}"#).unwrap();
+        assert_eq!((old.path, old.sdk, old.choice), (Some("C:\\tools\\claude.exe".into()), false, Choice::default()));
+        let new = r#"{"path":null,"sdk":true,"runsOn":"endpoint","endpoint":{"address":"https://e.example","token":true}}"#;
+        assert_eq!(serde_json::to_string(&serde_json::from_str::<ClaudeSetup>(new).unwrap()).unwrap(), new);
+    }
 }

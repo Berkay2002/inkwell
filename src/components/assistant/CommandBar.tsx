@@ -2,7 +2,7 @@ import { type CSSProperties, type ReactNode, useEffect, useLayoutEffect, useRef,
 import { type Msg, providerOf, useAi } from "../../lib/aiStore";
 import { type DocState, useStore } from "../../store";
 import { Icon } from "../Icons";
-import { Answer, CloseButton, Composer, Consent, Gate, Glyph, MoreMenu, ProviderPicker, isReady, usePop } from "./parts";
+import { Answer, CloseButton, Composer, Consent, Gate, Glyph, MoreMenu, ProviderPicker, RunsOn, isReady, usePop } from "./parts";
 import { type BarAt, barStage, surfaceLeft, surfaceMaxH, surfaceWidth, useBar } from "./barView";
 
 // The command bar, after ChatGPT's companion composer: one rounded surface that is the composer at rest,
@@ -150,7 +150,7 @@ export function Bar({ doc }: { doc: DocState }) {
               {pending ? <Consent doc={doc.id} /> : !ready ? <Gate doc={doc.id} /> : <Thread doc={doc} open={open} />}
             </div>
           </div>
-          {ready && !pending && <Composer doc={doc} variant="bar" trail={<MoreMenu doc={doc} up />} />}
+          {ready && !pending && <Composer doc={doc} variant="bar" trail={<><RunsOn doc={doc.id} /><MoreMenu doc={doc} up /></>} />}
         </section>
       </div>
       <Connector />

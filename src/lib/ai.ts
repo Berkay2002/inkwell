@@ -27,6 +27,8 @@ export interface AiStatus {
   version?: string | null;
   /** What `error` is about, as in the chat's `error` event. */
   hint?: string | null;
+  /** What Claude Code itself says it runs on, where that is what the user chose. */
+  runsOn?: RunsOn | null;
 }
 
 export interface Prepared {
@@ -66,6 +68,8 @@ export interface AskRequest {
   /** The text selected in the viewer, 0-based page. */
   selection?: { text: string; page: number } | null;
   permissions?: Permissions;
+  /** The address the user agreed to send this document to, when that is not Anthropic. */
+  endpoint?: string | null;
 }
 
 /** One tool call of a turn, at its latest step. `waiting` is a card needing Apply / Reject. */
@@ -130,14 +134,34 @@ export const aiStatus = (provider: ProviderId) => invoke<AiStatus>("ai_status", 
 export const aiPrepare = (doc: number, provider: ProviderId) => invoke<Prepared>("ai_prepare", { doc, provider });
 /** Native file dialog for `claude`; Rust vets the file and keeps it. Resolves to the path, or null when closed. */
 export const aiPickClaudePath = () => invoke<string | null>("ai_pick_claude_path");
-/** The Claude settings, kept by Rust. */
+/** What Claude runs on: the user's subscription, their API key, or an endpoint of their choice. */
+export type RunsOn = "subscription" | "key" | "endpoint";
+
+/** The Claude settings, kept by Rust; the keys themselves never come back. */
 export interface ClaudeSetup {
   /** The `claude` picked earlier (null: Inkwell finds it itself). */
   path: string | null;
   /** Through the Claude Agent SDK instead of directly. */
   sdk: boolean;
+  runsOn: RunsOn;
+  /** `token`: its key is sent as a bearer token. */
+  endpoint: { address: string; token: boolean } | null;
+  hasKey: boolean;
+  hasEndpointKey: boolean;
 }
+
+/** The address Claude's requests go to instead of Anthropic, if the user chose one. */
+export const endpointOf = (c: ClaudeSetup | null) => (c?.runsOn === "endpoint" ? (c.endpoint?.address ?? null) : null);
+
+export const runsOnLabel = (r: RunsOn, c: ClaudeSetup | null) =>
+  r === "subscription" ? "your subscription" : r === "key" ? "your API key" : `the key for ${c?.endpoint?.address ?? "your endpoint"}`;
 export const aiClaudeSetup = () => invoke<ClaudeSetup>("ai_claude_setup");
+export const aiClaudeRunOn = (runsOn: RunsOn) => invoke<void>("ai_claude_run_on", { runsOn });
+export const aiClaudeUseKey = (key: string) => invoke<void>("ai_claude_use_key", { key });
+/** Without `key`: the one kept for this same address. */
+export const aiClaudeUseEndpoint = (address: string, token: boolean, key: string | null) =>
+  invoke<void>("ai_claude_use_endpoint", { address, token, key });
+export const aiClaudeRemoveKey = (of: RunsOn) => invoke<void>("ai_claude_remove_key", { of });
 export const aiClaudeUseSdk = (on: boolean) => invoke<void>("ai_claude_use_sdk", { on });
 export const aiClearClaudePath = () => invoke<void>("ai_clear_claude_path");
 export const aiCancel = (doc: number) => invoke<void>("ai_cancel", { doc });
@@ -179,6 +203,8 @@ export interface AiSettings {
   /** Agreed to send document text to OpenAI (Codex) / to Anthropic (Claude): each is asked once. */
   consent: boolean;
   claudeConsent: boolean;
+  /** The other address the user agreed to send document text to; another one is asked about again. */
+  claudeEndpointConsent: string | null;
   hideSources: boolean;
   /** Docked width in px. */
   width: number;
@@ -199,6 +225,7 @@ const DEFAULTS: AiSettings = {
   claudeEffort: "medium",
   consent: false,
   claudeConsent: false,
+  claudeEndpointConsent: null,
   hideSources: false,
   width: 400,
   mode: "docked",
