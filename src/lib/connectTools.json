@@ -1,0 +1,41 @@
+{
+  "_about": "Which of the assistant's tools other apps (Claude Desktop, Claude Code, Codex) get through Inkwell's MCP server, docs/connect.md. Every tool of ai::tools::builtin() must be in `offered` or in `withheld` (with why); a Rust test (ai/connect/tests.rs) fails when a new tool has no decision, and a tool in neither is not offered.",
+  "offered": [
+    "check_accessibility",
+    "check_preflight",
+    "get_document_info",
+    "get_outline",
+    "get_page_image",
+    "get_text",
+    "go_to_page",
+    "list_comments",
+    "list_form_fields",
+    "redact_list_marks",
+    "search",
+    "show_source"
+  ],
+  "withheld": {
+    "add_comment": "Changes the document: comes with the approval cards.",
+    "delete_pages": "Changes the document: comes with the approval cards.",
+    "fill_form_fields": "Changes the document: comes with the approval cards.",
+    "organize_pages": "Changes the document: comes with the approval cards.",
+    "page_marks": "Changes the document: comes with the approval cards.",
+    "redact_apply": "Changes the document: comes with the approval cards.",
+    "redact_find_and_mark": "Changes the document: comes with the approval cards.",
+    "redact_mark_area": "Changes the document: comes with the approval cards.",
+    "redact_unmark": "Changes the document: comes with the approval cards.",
+    "compare_documents": "Reads the saved file as well, which may still hold what the user has just redacted.",
+    "compare_with_open_document": "Reads another open document than the one the user allowed.",
+    "compress_document": "Writes a new file: not until that has been thought through for other apps.",
+    "convert_to_standard": "Writes a new file: not until that has been thought through for other apps.",
+    "create_blank_pdf": "Writes a new file: not until that has been thought through for other apps.",
+    "export_document": "Writes a new file: not until that has been thought through for other apps.",
+    "edit_text": "Not in the first version: rewriting the text of a document from outside has not been thought through.",
+    "fix_accessibility": "Not in the first version: other apps check accessibility, the fixes stay in Inkwell.",
+    "ocr_document": "Not in the first version: a long job whose language and engine the user picks in Inkwell.",
+    "sanitize_document": "Not in the first version: deletes hidden information of the whole document; redaction from outside covers what is marked.",
+    "set_document_properties": "Not in the first version: not among the changes chosen for other apps.",
+    "get_selection": "A selection belongs to a question asked in Inkwell; an outside call has none.",
+    "open_tool": "Opens passwords, permissions, combining and other tools another app has no business in."
+  }
+}

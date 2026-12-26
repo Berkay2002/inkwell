@@ -3,12 +3,13 @@
 //! `codex app-server`) or Claude Code (`claude`, see `claude/`). No API keys; Inkwell itself keeps
 //! only the path of a `claude` the user picked (Claude Code keeps its usual local session
 //! transcripts of a chat, as it does for any run). Text leaves the machine only on an explicit user
-//! action.
+//! action. `connect/` is the other direction: the user's own AI apps working in the open document.
 
 pub mod actions;
 pub mod chat;
 pub mod claude;
 pub mod codex;
+pub mod connect;
 pub mod jobs;
 mod gate;
 pub mod provider;
@@ -67,10 +68,11 @@ struct ActingHost {
 }
 
 impl ActingHost {
-    fn new(eng: Arc<Engine>, doc: DocId, app: tauri::AppHandle, window: String) -> Self {
+    /// `who` names the maker in the undo and version history: "assistant", or the app a call came from.
+    fn new(eng: Arc<Engine>, doc: DocId, app: tauri::AppHandle, window: String, who: &str) -> Self {
         static TURNS: AtomicU64 = AtomicU64::new(1);
         let n = TURNS.fetch_add(1, Ordering::Relaxed);
-        ActingHost { inner: EngineHost { eng, doc }, turn: format!("assistant-{n}"), edited: AtomicBool::new(false), app, window }
+        ActingHost { inner: EngineHost { eng, doc }, turn: format!("{who}-{n}"), edited: AtomicBool::new(false), app, window }
     }
 }
 
@@ -159,7 +161,7 @@ pub fn ai_ask(
     on_event: Channel<ChatEvent>,
 ) -> Result<(), String> {
     let (eng, ai) = (eng.inner().clone(), ai.inner().clone());
-    let host = Arc::new(ActingHost::new(eng.clone(), doc, window.app_handle().clone(), window.label().to_string()));
+    let host = Arc::new(ActingHost::new(eng.clone(), doc, window.app_handle().clone(), window.label().to_string(), "assistant"));
     let p = ai.provider(provider.unwrap_or_default());
     let loader: provider::Loader = {
         let ai = ai.clone();

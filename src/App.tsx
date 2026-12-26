@@ -22,11 +22,13 @@ import { SignRail } from "./components/sign/SignRail";
 import { SignBanner, SignCreator, SignStrip } from "./components/sign/SignTools";
 import { SearchDriver, SearchPanel } from "./components/search/SearchPanel";
 import { wireCommentRail } from "./lib/commentRail";
+import { wireConnect } from "./lib/connect";
 import { wirePrepressRail } from "./lib/prepressRail";
 import { PrepressPanel } from "./components/prepress/PrepressPanel";
 import { PrepressSheets } from "./components/prepress/PrepressSheets";
 import { Sidebar } from "./components/Sidebar";
 import { ThreadHost } from "./components/threads/Threads";
+import { AppQuestions } from "./components/connect/OtherApps";
 import { ConvertPanel } from "./components/ConvertPanel";
 import { MarksPanel } from "./components/MarksPanel";
 import { ProtectPanel, SecurityNotice } from "./components/ProtectPanel";
@@ -98,6 +100,7 @@ export default function App() {
   useEffect(() => startHistoryEvents(), []);
   useEffect(() => wireCommentRail(), []);
   useEffect(() => wirePrepressRail(), []);
+  useEffect(() => wireConnect(), []);
 
   // Every open document's history state (recovery and "same document?" prompts show over the page).
   useEffect(() => {
@@ -341,6 +344,9 @@ export default function App() {
       </Guard>
       <Guard name="Form data records" variant="overlay">
         <RecordPicker />
+      </Guard>
+      <Guard name="Other apps" variant="overlay">
+        <AppQuestions />
       </Guard>
       <Guard name="Notifications" variant="overlay">
         <Toast />

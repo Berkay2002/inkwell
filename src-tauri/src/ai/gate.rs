@@ -4,10 +4,11 @@
 //! is a value the caller hands back to the model; a turn is never left hanging.
 //!
 //! Codex reaches it from its stream loop (`item/tool/call`), Claude from the MCP server's request
-//! threads. Neither provider's wire format is in here.
+//! threads, the user's other AI apps from `connect/`. No one's wire format is in here.
 
-use super::chat::{ActState, ChatEvent, Sink, TurnCtx};
-use super::tools::{self, Class, Ctx, Mode, Tool};
+use super::chat::{ActState, ChatEvent, Sink};
+use super::text::DocText;
+use super::tools::{self, Class, Ctx, DocHost, Mode, Selected, Tool};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -40,6 +41,15 @@ pub(super) struct Gate<'a> {
     pub approval_ms: u64,
 }
 
+/// What one call works against, with or without a chat behind it.
+pub(super) struct CallCtx<'a> {
+    /// The document's file name.
+    pub name: &'a str,
+    pub selection: Option<&'a Selected>,
+    pub text: &'a DocText,
+    pub host: &'a dyn DocHost,
+}
+
 /// Arguments as the model sent them: some models hand them over as a JSON string.
 pub(super) fn parse_args(v: Option<&Value>) -> Value {
     let args = match v {
@@ -56,7 +66,7 @@ pub(super) fn run_call(
     call_id: &str,
     name: &str,
     args: &Value,
-    ctx: &TurnCtx,
+    ctx: &CallCtx,
     page: &mut u32,
     sink: &Sink,
 ) -> Result<tools::Output, String> {
@@ -92,9 +102,9 @@ pub(super) fn run_call(
     let tc = Ctx {
         text: ctx.text,
         host: ctx.host,
-        name: &ctx.req.name,
+        name: ctx.name,
         current_page: *page,
-        selection: ctx.req.selection.as_ref(),
+        selection: ctx.selection,
         cancel: gate.cancel,
         progress: &progress,
     };

@@ -15,6 +15,7 @@ import { type PageDark, togglePageDark } from "../lib/pageDark";
 import { usePagesDark, useSystemDark } from "../lib/usePagesDark";
 import { type DocState, pageLabel, type Theme, useStore } from "../store";
 import { AssistantToggle } from "./assistant/AssistantPanel";
+import { ConnectedApps } from "./connect/OtherApps";
 import { HistoryToggle } from "./history/HistoryPanel";
 import { Icon, type IconName } from "./Icons";
 import { MenuButton } from "./Menu";
@@ -87,6 +88,7 @@ export function TabBar() {
         <Icon name="plus" />
       </button>
       <span className="grow" data-tauri-drag-region />
+      <ConnectedApps />
       <WindowControls />
     </div>
   );

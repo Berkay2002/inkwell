@@ -11,14 +11,14 @@
 //! Flags verified against Claude Code 2.1.296 (see docs/ai-claude.md).
 
 mod exe;
-mod mcp;
-mod private;
+pub(super) mod mcp;
+pub(super) mod private;
 mod proc;
 #[cfg(test)]
 mod tests;
 
-use super::chat::{AskRequest, ChatEvent, ModelInfo, Sink, Status, TurnCtx, header_text};
-use super::gate::{self, Gate};
+use super::chat::{AskRequest, ChatEvent, ModelInfo, Sink, Status, header_text};
+use super::gate::{self, CallCtx, Gate};
 use super::provider::{Loader, Provider, ProviderId};
 use super::text::{self, Citation, DocText, Task};
 #[cfg(test)]
@@ -511,7 +511,7 @@ impl ClaudeProvider {
                 closed: &sess.closed,
                 approval_ms: approval_ms.load(Ordering::SeqCst),
             };
-            let ctx = TurnCtx { req: &turn.req, text: &turn.text, host: &*turn.host };
+            let ctx = CallCtx { name: &turn.req.name, selection: turn.req.selection.as_ref(), text: &turn.text, host: &*turn.host };
             let out = gate::run_call(&g, &call_id, name, &args, &ctx, &mut page, &turn.sink);
             *turn.page.lock().unwrap() = page;
             if let Ok(o) = &out {

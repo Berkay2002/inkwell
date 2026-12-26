@@ -1,7 +1,8 @@
-//! Inkwell's tools as an MCP server (streamable HTTP, JSON responses) for one `claude` child.
+//! Inkwell's tools as an MCP server (streamable HTTP, JSON responses), for one `claude` child or for the
+//! user's other AI apps (`ai/connect/`, which brings its own `Service`).
 //!
-//! Bound to 127.0.0.1 on a port the OS picks, for the life of that child only. Every request must
-//! carry the bearer token generated for this child (it travels to the child in a private config
+//! Bound to 127.0.0.1 on a port the OS picks, for the life of that child (or of that switch) only. Every
+//! request must carry the bearer token generated for this server (it travels in a private
 //! file, never on a command line), a `Host` naming this very address and no `Origin` header (a web
 //! page cannot call it). A request failing any of that gets an answer without a tool being touched.
 //!
@@ -13,27 +14,66 @@ use base64::Engine as _;
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
+use std::thread::JoinHandle;
 use std::time::Duration;
 
 /// What the handler gets: tool name, arguments, and the id the model gave the call (Claude Code puts
 /// it in `_meta`), which the activity trail and the approval card use.
 pub type Handler = Arc<dyn Fn(&str, Value, Option<String>) -> Result<tools::Output, String> + Send + Sync>;
 
+/// What the server answers with, once a request is allowed in.
+pub trait Service: Send + Sync + 'static {
+    /// One JSON-RPC message; `session` is its `Mcp-Session-Id`.
+    fn message(&self, session: Option<&str>, msg: &Value) -> Reply;
+    /// A GET: keeps the connection for as long as it needs it, or hands it back (405).
+    fn stream(&self, _session: Option<&str>, conn: TcpStream) -> Result<(), TcpStream> {
+        Err(conn)
+    }
+}
+
+pub enum Reply {
+    /// `None`: a notification, nothing to answer.
+    Body(Option<Value>),
+    /// The answer to `initialize`, with the session it started.
+    Hello { body: Value, session: String },
+    /// No such session (404).
+    Unknown,
+}
+
+/// The tools for one `claude` child, which has the only session there is.
+struct Tools {
+    tools: Arc<RwLock<Vec<Arc<Tool>>>>,
+    handler: Handler,
+}
+
+impl Service for Tools {
+    fn message(&self, _: Option<&str>, msg: &Value) -> Reply {
+        Reply::Body(rpc(msg, &self.tools, &self.handler))
+    }
+}
+
 const MAX_HEADER: usize = 16 * 1024;
 const MAX_BODY: usize = 2 * 1024 * 1024;
 /// A request line that does not arrive in this time is dropped (a connection that never speaks).
 const READ_TIMEOUT: Duration = Duration::from_secs(15);
+/// Connections served at once; more are dropped unanswered.
+const MAX_CONNECTIONS: usize = 128;
 
 pub struct McpServer {
     pub port: u16,
     pub token: String,
     stop: Arc<AtomicBool>,
+    accepting: Mutex<Option<JoinHandle<()>>>,
 }
 
 impl McpServer {
     pub fn start(tools: Arc<RwLock<Vec<Arc<Tool>>>>, handler: Handler) -> std::io::Result<McpServer> {
+        Self::serve(Arc::new(Tools { tools, handler }))
+    }
+
+    pub fn serve(service: Arc<dyn Service>) -> std::io::Result<McpServer> {
         let listener = TcpListener::bind(("127.0.0.1", 0))?;
         let port = listener.local_addr()?.port();
         listener.set_nonblocking(true)?;
@@ -41,21 +81,27 @@ impl McpServer {
         let stop = Arc::new(AtomicBool::new(false));
         let st = stop.clone();
         let tok = token.clone();
-        std::thread::Builder::new().name("claude-mcp".into()).spawn(move || {
+        let open = Arc::new(AtomicUsize::new(0));
+        let accepting = std::thread::Builder::new().name("mcp".into()).spawn(move || {
             while !st.load(Ordering::SeqCst) {
                 match listener.accept() {
                     Ok((conn, _)) => {
-                        let (tools, handler, tok) = (tools.clone(), handler.clone(), tok.clone());
-                        let _ = std::thread::Builder::new()
-                            .name("claude-mcp-conn".into())
-                            .spawn(move || serve(conn, port, &tok, &tools, &handler));
+                        if open.load(Ordering::SeqCst) >= MAX_CONNECTIONS {
+                            continue;
+                        }
+                        let one = Counted::new(&open);
+                        let (service, tok, st) = (service.clone(), tok.clone(), st.clone());
+                        let _ = std::thread::Builder::new().name("mcp-conn".into()).spawn(move || {
+                            let _one = one;
+                            serve(conn, port, &tok, &st, &*service)
+                        });
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => std::thread::sleep(Duration::from_millis(40)),
                     Err(_) => std::thread::sleep(Duration::from_millis(200)),
                 }
             }
         })?;
-        Ok(McpServer { port, token, stop })
+        Ok(McpServer { port, token, stop, accepting: Mutex::new(Some(accepting)) })
     }
 
     pub fn url(&self) -> String {
@@ -65,6 +111,30 @@ impl McpServer {
     /// Stops accepting. Calls already running finish (the turn's cancel flag ends their waits).
     pub fn stop(&self) {
         self.stop.store(true, Ordering::SeqCst);
+    }
+
+    /// [`McpServer::stop`], and the port is closed when it returns.
+    pub fn close(&self) {
+        self.stop();
+        if let Some(t) = self.accepting.lock().unwrap().take() {
+            let _ = t.join();
+        }
+    }
+}
+
+/// One served connection, counted while it lives.
+struct Counted(Arc<AtomicUsize>);
+
+impl Counted {
+    fn new(n: &Arc<AtomicUsize>) -> Self {
+        n.fetch_add(1, Ordering::SeqCst);
+        Counted(n.clone())
+    }
+}
+
+impl Drop for Counted {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
@@ -100,7 +170,8 @@ impl Request {
 }
 
 fn read_request(conn: &TcpStream) -> Result<Request, (u16, &'static str)> {
-    let mut r = BufReader::new(conn.try_clone().map_err(|_| (500, "io"))?);
+    // a line that never ends must not fill the memory: the limit is lifted to the body's once its length is known
+    let mut r = BufReader::new(conn.try_clone().map_err(|_| (500, "io"))?.take(MAX_HEADER as u64));
     let mut line = String::new();
     r.read_line(&mut line).map_err(|_| (400, "bad request"))?;
     let mut parts = line.split_whitespace();
@@ -130,17 +201,22 @@ fn read_request(conn: &TcpStream) -> Result<Request, (u16, &'static str)> {
     Ok(Request { body: read_body(&mut r, &req)?, ..req })
 }
 
-fn read_body(r: &mut BufReader<TcpStream>, req: &Request) -> Result<Vec<u8>, (u16, &'static str)> {
+fn read_body(r: &mut BufReader<std::io::Take<TcpStream>>, req: &Request) -> Result<Vec<u8>, (u16, &'static str)> {
     let len: usize = req.header("content-length").and_then(|v| v.parse().ok()).unwrap_or(0);
     if len > MAX_BODY {
         return Err((413, "body too large"));
     }
+    r.get_mut().set_limit(len as u64);
     let mut body = vec![0u8; len];
     r.read_exact(&mut body).map_err(|_| (400, "short body"))?;
     Ok(body)
 }
 
 fn write_response(conn: &mut TcpStream, status: u16, body: Option<&Value>) {
+    respond(conn, status, body, None)
+}
+
+fn respond(conn: &mut TcpStream, status: u16, body: Option<&Value>, session: Option<&str>) {
     let reason = match status {
         200 => "OK",
         202 => "Accepted",
@@ -158,6 +234,9 @@ fn write_response(conn: &mut TcpStream, status: u16, body: Option<&Value>) {
     if body.is_some() {
         head.push_str("Content-Type: application/json\r\n");
     }
+    if let Some(s) = session {
+        head.push_str(&format!("Mcp-Session-Id: {s}\r\n"));
+    }
     head.push_str("\r\n");
     let _ = conn.write_all(head.as_bytes());
     let _ = conn.write_all(&data);
@@ -165,7 +244,7 @@ fn write_response(conn: &mut TcpStream, status: u16, body: Option<&Value>) {
     let _ = conn.shutdown(Shutdown::Both);
 }
 
-fn serve(mut conn: TcpStream, port: u16, token: &str, tools: &RwLock<Vec<Arc<Tool>>>, handler: &Handler) {
+fn serve(mut conn: TcpStream, port: u16, token: &str, stopped: &AtomicBool, service: &dyn Service) {
     // Winsock gives an accepted socket the listener's non-blocking mode: reads would fail with
     // WouldBlock whenever the request is not there yet
     let _ = conn.set_nonblocking(false);
@@ -191,9 +270,18 @@ fn serve(mut conn: TcpStream, port: u16, token: &str, tools: &RwLock<Vec<Arc<Too
     if req.path.split('?').next() != Some("/mcp") {
         return write_response(&mut conn, 404, None);
     }
+    // accepted just before the server was stopped: it is over for this one too
+    if stopped.load(Ordering::SeqCst) {
+        return;
+    }
+    let session = req.header("mcp-session-id");
     match req.method.as_str() {
-        // no server-initiated stream: the client carries on without one
-        "GET" => write_response(&mut conn, 405, None),
+        // no server-initiated stream (405): the client carries on without one
+        "GET" => {
+            if let Err(mut conn) = service.stream(session, conn) {
+                write_response(&mut conn, 405, None)
+            }
+        }
         "DELETE" => write_response(&mut conn, 200, None),
         "POST" => {
             // a tool call may wait for the user: the read timeout is for the request only
@@ -202,9 +290,11 @@ fn serve(mut conn: TcpStream, port: u16, token: &str, tools: &RwLock<Vec<Arc<Too
                 Ok(v) => v,
                 Err(_) => return write_response(&mut conn, 400, None),
             };
-            match rpc(&msg, tools, handler) {
-                Some(reply) => write_response(&mut conn, 200, Some(&reply)),
-                None => write_response(&mut conn, 202, None),
+            match service.message(session, &msg) {
+                Reply::Body(Some(reply)) => write_response(&mut conn, 200, Some(&reply)),
+                Reply::Body(None) => write_response(&mut conn, 202, None),
+                Reply::Hello { body, session } => respond(&mut conn, 200, Some(&body), Some(&session)),
+                Reply::Unknown => write_response(&mut conn, 404, None),
             }
         }
         _ => write_response(&mut conn, 405, None),

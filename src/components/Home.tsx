@@ -3,6 +3,7 @@ import { getVersion } from "@tauri-apps/api/app";
 import { join, resourceDir } from "@tauri-apps/api/path";
 import { message } from "@tauri-apps/plugin-dialog";
 import { ocrChooseTesseract, ocrClearTesseract } from "../lib/api";
+import { useConnect } from "../lib/connect";
 import { useTools } from "../lib/toolsStore";
 import { openDialog } from "../lib/commands";
 import { type Recent, baseName, dirName, formatSize, greeting, keyOf, ordered, relTime, shortDir, whenLabel } from "../lib/recent";
@@ -93,6 +94,7 @@ function Landing({ over, onSeeAll }: { over: boolean; onSeeAll: () => void }) {
     ["highQuality", "High quality"],
   ];
   const set = useTools.getState().setSettings;
+  const otherApps = useConnect((s) => s.enabled);
 
   const settings: MenuEntry[] = [
     ...themes.map(([t, label]): MenuEntry => ({ label: `Theme: ${label}`, checked: theme === t, onSelect: () => useStore.getState().setTheme(t) })),
@@ -103,6 +105,7 @@ function Landing({ over, onSeeAll }: { over: boolean; onSeeAll: () => void }) {
     // OCR languages are chosen in the Recognize text sheet; only where Tesseract lives is a setting.
     { label: "Tesseract location…", onSelect: () => void ocrChooseTesseract() },
     { label: "Forget Tesseract location", onSelect: () => void ocrClearTesseract() },
+    { label: "Let other AI apps use Inkwell", checked: otherApps, onSelect: () => void useConnect.getState().setEnabled(!otherApps) },
     "sep",
     { label: "Command palette", hint: "Ctrl+K", onSelect: () => useStore.getState().setUi({ paletteOpen: true }) },
     { label: "Clear recent files", onSelect: () => useRecents.getState().clear() },

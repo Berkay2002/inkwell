@@ -280,10 +280,12 @@ async fn authenticate(app: tauri::AppHandle, eng: Eng<'_>, hist: State<'_, Arc<H
 }
 
 #[tauri::command]
-fn close_document(eng: Eng<'_>, hist: State<'_, Arc<History>>, pre: State<'_, Arc<prepress::app::Prepress>>, doc: DocId) {
+fn close_document(eng: Eng<'_>, hist: State<'_, Arc<History>>, pre: State<'_, Arc<prepress::app::Prepress>>, other: State<'_, Arc<ai::connect::Connect>>, doc: DocId) {
     hist.forget(doc);
     pre.drop_doc(doc);
     eng.close(doc);
+    // after the engine let go of it, so no app can be allowed it any more
+    other.close_doc(doc);
 }
 
 #[derive(Serialize, Clone)]
@@ -1400,6 +1402,12 @@ pub fn run() {
             ai::ai_claude_path,
             ai::ai_clear_claude_path,
             ai::ai_close,
+            ai::connect::app::connect_state,
+            ai::connect::app::connect_enable,
+            ai::connect::app::connect_answer,
+            ai::connect::app::connect_level,
+            ai::connect::app::connect_end,
+            ai::connect::app::connect_view,
         ])
         .setup(move |app| {
             #[cfg(windows)]
@@ -1410,13 +1418,19 @@ pub fn run() {
             }
             app.manage(Arc::new(tools::paths::ToolPaths::load(app.handle())));
             ai::restore_claude_path(app.handle(), &app.state::<Arc<ai::Hub>>());
+            ai::connect::app::start(app.handle())?;
             batch::app::sweep_at_startup(app.handle());
             // A quit while a catalog was being built can have left a saved redaction's file to forget.
             let handle = app.handle().clone();
             std::thread::spawn(move || search::catalog::app::replay_pending_at_startup(&handle));
             Ok(())
         })
-        .run(tauri::generate_context!())
-        .expect("error while running Inkwell");
+        .build(tauri::generate_context!())
+        .expect("error while running Inkwell")
+        .run(|app, event| {
+            if let tauri::RunEvent::Exit = event {
+                app.state::<Arc<ai::connect::Connect>>().shutdown();
+            }
+        });
 }
 

@@ -130,6 +130,9 @@ interface AiStore {
   grantConsent: () => void;
   declineConsent: () => void;
   setSettings: (p: Partial<AiSettings>) => void;
+  /** Does in the window what a tool call asked for: a changed document, another page, a tool. (The assistant's own
+   *  calls and those of other apps, `connect.ts`; a new file belongs to the message that offers it.) */
+  applyUi: (doc: number, a: ai.UiAction) => void;
   setSelection: (s: Selection | null) => void;
   /** `msg`: the answer the citation sits in. */
   showCitation: (doc: number, c: Citation, msg?: number) => void;
@@ -253,10 +256,8 @@ export const useAi = create<AiStore>((set, get) => {
             }
             case "ui": {
               const a = e.action;
-              if (a.type === "edited") adopt(doc, a);
-              else if (a.type === "file") patchMsg(doc, bot.id, (m) => ({ ...m, files: addOffer(m.files, { name: a.name, path: a.path, token: a.token }) }));
-              else if (a.type === "openTool") void openAppTool(a.tool, useStore.getState().docs[doc] ?? null);
-              else reveal(doc, a.page, a.type === "show" ? a.rects : [], 0);
+              if (a.type === "file") patchMsg(doc, bot.id, (m) => ({ ...m, files: addOffer(m.files, { name: a.name, path: a.path, token: a.token }) }));
+              else get().applyUi(doc, a);
               break;
             }
             case "done":
@@ -504,6 +505,12 @@ export const useAi = create<AiStore>((set, get) => {
       if (p) run(p.doc, p.task, p.label);
     },
     declineConsent: () => set({ pending: null }),
+
+    applyUi: (doc, a) => {
+      if (a.type === "edited") adopt(doc, a);
+      else if (a.type === "openTool") void openAppTool(a.tool, useStore.getState().docs[doc] ?? null);
+      else if (a.type !== "file") reveal(doc, a.page, a.type === "show" ? a.rects : [], 0);
+    },
 
     setSettings: (p) => {
       const settings = { ...get().settings, ...p };

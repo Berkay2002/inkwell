@@ -43,18 +43,75 @@ pub fn private_dir_in(root: &Path) -> io::Result<PathBuf> {
 }
 
 /// Writes `bytes` to a file that must not exist yet (`create_new`: a planted file or link is an
-/// error, not something to write through). On unix only the owner can read it.
+/// error, not something to write through). Only the owner can read it: on Windows the folder's own
+/// rights are not enough, other programs add accounts to AppData (a sandbox user, say).
 pub fn write_new_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    let mut o = std::fs::OpenOptions::new();
-    o.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        o.mode(0o600);
-    }
-    let mut f = o.open(path)?;
+    let mut f = create_new_private(path)?;
     f.write_all(bytes)?;
     f.flush()
+}
+
+#[cfg(unix)]
+fn create_new_private(path: &Path) -> io::Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(path)
+}
+
+#[cfg(windows)]
+fn create_new_private(path: &Path) -> io::Result<std::fs::File> {
+    use std::os::windows::{ffi::OsStrExt, io::FromRawHandle};
+    use windows_sys::Win32::Foundation::{GENERIC_WRITE, INVALID_HANDLE_VALUE, LocalFree};
+    use windows_sys::Win32::Security::Authorization::{ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1};
+    use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
+    use windows_sys::Win32::Storage::FileSystem::{CREATE_NEW, CreateFileW, FILE_ATTRIBUTE_NORMAL};
+    // protected (nothing inherited), full access for this user and nobody else
+    let sddl: Vec<u16> = format!("D:P(A;;FA;;;{})\0", user_sid()?).encode_utf16().collect();
+    let name: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+    let mut sd = std::ptr::null_mut();
+    // SAFETY: both strings end in a zero and outlive the calls; `sd` is freed once, after its last use; the
+    // handle is checked and owned by the returned file alone.
+    unsafe {
+        if ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.as_ptr(), SDDL_REVISION_1, &mut sd, std::ptr::null_mut()) == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let sa = SECURITY_ATTRIBUTES { nLength: size_of::<SECURITY_ATTRIBUTES>() as u32, lpSecurityDescriptor: sd, bInheritHandle: 0 };
+        let h = CreateFileW(name.as_ptr(), GENERIC_WRITE, 0, &sa, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, std::ptr::null_mut());
+        let e = io::Error::last_os_error();
+        LocalFree(sd);
+        if h == INVALID_HANDLE_VALUE { Err(e) } else { Ok(std::fs::File::from_raw_handle(h)) }
+    }
+}
+
+/// The account this process runs as, as `S-1-5-…`.
+#[cfg(windows)]
+fn user_sid() -> io::Result<String> {
+    use windows_sys::Win32::Foundation::{CloseHandle, LocalFree};
+    use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
+    use windows_sys::Win32::Security::{GetTokenInformation, TOKEN_QUERY, TOKEN_USER, TokenUser};
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+    // SAFETY: the token is closed once; `buf` is aligned for TOKEN_USER and larger than one with the longest SID
+    // (16 + 68 bytes), and is only read when the call filled it; `s` is a zero-ended string freed once.
+    unsafe {
+        let mut token = std::ptr::null_mut();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let (mut buf, mut n) = ([0u64; 32], 0u32);
+        let ok = GetTokenInformation(token, TokenUser, buf.as_mut_ptr().cast(), size_of_val(&buf) as u32, &mut n);
+        let e = io::Error::last_os_error();
+        CloseHandle(token);
+        if ok == 0 {
+            return Err(e);
+        }
+        let mut s: *mut u16 = std::ptr::null_mut();
+        if ConvertSidToStringSidW((*buf.as_ptr().cast::<TOKEN_USER>()).User.Sid, &mut s) == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let len = (0..).take_while(|i| *s.add(*i) != 0).count();
+        let sid = String::from_utf16_lossy(std::slice::from_raw_parts(s, len));
+        LocalFree(s.cast());
+        Ok(sid)
+    }
 }
 
 #[cfg(test)]
@@ -82,6 +139,23 @@ mod tests {
             assert_eq!(hex.len(), 32, "{name}");
             assert!(hex.chars().all(|c| c.is_ascii_hexdigit()), "{name}");
         }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn only_this_user_may_open_the_file_whatever_the_folder_allows() {
+        let root = scratch("acl");
+        let f = root.join("token.json");
+        write_new_private(&f, b"secret").unwrap();
+        assert_eq!(std::fs::read(&f).unwrap(), b"secret");
+        // moved into place, as the endpoint file is
+        let g = root.join("moved.json");
+        std::fs::rename(&f, &g).unwrap();
+        let out = std::process::Command::new("icacls").arg(&g).output().unwrap();
+        let text = String::from_utf8_lossy(&out.stdout).into_owned();
+        assert_eq!(text.matches(":(").count(), 1, "one entry: {text}");
+        assert!(text.contains(":(F)"), "full, and not inherited (I): {text}");
         let _ = std::fs::remove_dir_all(&root);
     }
 

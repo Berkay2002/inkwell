@@ -803,7 +803,8 @@ impl Assistant {
             closed: &session.closed,
             approval_ms: self.approval_ms.load(Ordering::SeqCst),
         };
-        let out = gate::run_call(&g, call_id, name, &args, ctx, page, sink);
+        let call = gate::CallCtx { name: &ctx.req.name, selection: ctx.req.selection.as_ref(), text: ctx.text, host: ctx.host };
+        let out = gate::run_call(&g, call_id, name, &args, &call, page, sink);
         if let Ok(o) = &out {
             session.state.lock().unwrap().sent.extend(o.seen.iter().cloned());
         }
@@ -812,10 +813,10 @@ impl Assistant {
 }
 
 /// What a turn's tool calls work against.
-pub(super) struct TurnCtx<'a> {
-    pub(super) req: &'a AskRequest,
-    pub(super) text: &'a DocText,
-    pub(super) host: &'a dyn DocHost,
+struct TurnCtx<'a> {
+    req: &'a AskRequest,
+    text: &'a DocText,
+    host: &'a dyn DocHost,
 }
 
 /// Title and outline for the first message of a thread.
