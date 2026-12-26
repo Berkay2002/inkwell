@@ -111,6 +111,8 @@ struct Request {
     n: u64,
     /// The call it came from.
     key: String,
+    /// The document it is about: once that is closed the result is not handed out any more.
+    grant: Option<Arc<Grant>>,
     done: Mutex<Option<Value>>,
     ready: Condvar,
 }
@@ -132,6 +134,8 @@ struct App {
     stream: Mutex<Option<TcpStream>>,
     docs: Mutex<HashMap<DocId, Arc<Grant>>>,
     refused: Mutex<HashSet<DocId>>,
+    /// "Not now" with no document in front: not asked again until there is one.
+    refused_home: AtomicBool,
     approvals: Mutex<HashMap<String, Sender<bool>>>,
     ask: Mutex<Option<Ask>>,
     requests: Mutex<Vec<Arc<Request>>>,
@@ -169,6 +173,8 @@ pub struct Connect {
     apps: Mutex<BTreeMap<u64, Arc<App>>>,
     /// The document in front and the page in view, as the window last said.
     view: Mutex<Option<(DocId, u32)>>,
+    /// Held by the change that waits for the user or runs: the next one is checked against what it left.
+    changing: Mutex<()>,
 }
 
 impl Connect {
@@ -192,6 +198,7 @@ impl Connect {
             error: Mutex::new(None),
             apps: Mutex::new(BTreeMap::new()),
             view: Mutex::new(None),
+            changing: Mutex::new(()),
         }
     }
 
@@ -219,7 +226,10 @@ impl Connect {
         } else {
             // off first, whatever happens to the file
             self.silence();
-            write_config(&self.dir, false).map_err(|e| format!("Turned off for now, but the setting could not be saved: {e}"))
+            write_config(&self.dir, false).map_err(|e| format!("Turned off for now, but the setting could not be saved: {e}")).and_then(|()| {
+                let left = self.dir.join(ENDPOINT).exists();
+                if left { Err(format!("Turned off, but the file {ENDPOINT} could not be removed. It opens nothing any more.")) } else { Ok(()) }
+            })
         };
         (self.emit)(Event::Changed);
         r
@@ -272,14 +282,14 @@ impl Connect {
             enabled: self.server.lock().unwrap().is_some() || error.is_some(),
             error,
             apps: shown
-                .map(|a| AppDto {
-                    id: a.id,
-                    name: a.name.clone(),
-                    level: *a.level.lock().unwrap(),
-                    last_used: Some(a.last_used.load(Ordering::SeqCst)).filter(|t| *t > 0),
-                    docs: a.docs.lock().unwrap().keys().copied().collect(),
-                    ask: a.ask.lock().unwrap().as_ref().map(|q| q.n),
-                    refused: a.refused.lock().unwrap().iter().copied().collect(),
+                .map(|a| {
+                    // one lock of an app at a time: inside the struct they would all be held to its end
+                    let level = *a.level.lock().unwrap();
+                    let docs = a.docs.lock().unwrap().keys().copied().collect();
+                    let ask = a.ask.lock().unwrap().as_ref().map(|q| q.n);
+                    let refused = a.refused.lock().unwrap().iter().copied().collect();
+                    let last_used = Some(a.last_used.load(Ordering::SeqCst)).filter(|t| *t > 0);
+                    AppDto { id: a.id, name: a.name.clone(), level, last_used, docs, ask, refused }
                 })
                 .collect(),
         }
@@ -369,6 +379,7 @@ impl Connect {
                 stream: Mutex::default(),
                 docs: Mutex::default(),
                 refused: Mutex::default(),
+                refused_home: AtomicBool::new(false),
                 approvals: Mutex::default(),
                 ask: Mutex::default(),
                 requests: Mutex::default(),
@@ -423,7 +434,7 @@ impl Connect {
             "list_documents" => {
                 let access = args["request_access"] == true;
                 let me = self.clone();
-                self.run(app, name, &args, move |app, _| me.list_documents(app, access))
+                self.run(app, name, &args, None, move |app, _| me.list_documents(app, access))
             }
             "check_request" => {
                 let n = tools::int(&args, "request").unwrap_or(0);
@@ -442,7 +453,7 @@ impl Connect {
                 if tool.class != Class::Read && *app.level.lock().unwrap() == Level::ReadOnly {
                     return refusal(
                         "The user lets this app read only, so nothing was changed. Tell them: they can choose \"Ask before each \
-                         change\" for this app in Inkwell, under Settings, Use Inkwell from other apps.",
+                         change\" for this app in Inkwell: Home, the gear, Use Inkwell from other apps.",
                     );
                 }
                 let key = args.clone();
@@ -452,14 +463,22 @@ impl Connect {
                     return refusal(GONE);
                 };
                 let me = self.clone();
-                self.run(app, name, &key, move |app, n| tool_result(&me.run_tool(app, &grant, &tool, &args, n)))
+                let about = Some(grant.clone());
+                self.run(app, name, &key, about, move |app, n| tool_result(&me.run_tool(app, &grant, &tool, &args, n)))
             }
         }
     }
 
     /// Runs `f` as a request of its own, which goes on when the client stops waiting, and answers with
     /// its result or, after `self.answer`, with its number.
-    fn run(self: &Arc<Self>, app: &Arc<App>, name: &str, args: &Value, f: impl FnOnce(&Arc<App>, u64) -> Value + Send + 'static) -> Value {
+    fn run(
+        self: &Arc<Self>,
+        app: &Arc<App>,
+        name: &str,
+        args: &Value,
+        grant: Option<Arc<Grant>>,
+        f: impl FnOnce(&Arc<App>, u64) -> Value + Send + 'static,
+    ) -> Value {
         let key = format!("{name} {args}");
         let r = {
             let mut all = app.requests.lock().unwrap();
@@ -479,7 +498,7 @@ impl Connect {
                 !old
             });
             let n = self.next.fetch_add(1, Ordering::SeqCst);
-            let r = Arc::new(Request { n, key, done: Mutex::default(), ready: Condvar::new() });
+            let r = Arc::new(Request { n, key, grant, done: Mutex::default(), ready: Condvar::new() });
             all.push(r.clone());
             r
         };
@@ -501,9 +520,13 @@ impl Connect {
         let until = Instant::now() + self.answer;
         let mut done = r.done.lock().unwrap();
         loop {
-            // before the result: nothing is handed out after the user pressed Disconnect
-            if app.ended.load(Ordering::SeqCst) {
+            // before the result: nothing is handed out to an app the user ended or cannot see any more, nor from a
+            // document that is closed
+            if app.gone() {
                 return refusal(DISCONNECTED);
+            }
+            if r.grant.as_ref().is_some_and(|g| g.closed.load(Ordering::SeqCst)) {
+                return refusal(GONE);
             }
             if let Some(v) = &*done {
                 return v.clone();
@@ -555,7 +578,7 @@ impl Connect {
             if front.is_some_and(|d| app.docs.lock().unwrap().contains_key(&d)) {
                 return Ok(());
             }
-            if front.is_some_and(|d| app.refused.lock().unwrap().contains(&d)) {
+            if front.map_or(app.refused_home.load(Ordering::SeqCst), |d| app.refused.lock().unwrap().contains(&d)) {
                 return Err(REFUSED.into());
             }
             if front.is_none() && self.eng.open_docs().is_empty() {
@@ -581,7 +604,10 @@ impl Connect {
         let r = match answer {
             Some((Some(doc), Some(level))) => self.allow(app, doc, level),
             Some((doc, _)) => {
-                app.refused.lock().unwrap().extend(doc);
+                match doc {
+                    Some(d) => drop(app.refused.lock().unwrap().insert(d)),
+                    None => app.refused_home.store(true, Ordering::SeqCst),
+                }
                 Err(REFUSED.into())
             }
             None => Err("The user did not answer in Inkwell, so no document was shared. Ask them before you try again.".into()),
@@ -595,6 +621,7 @@ impl Connect {
         // checked with the map held: `close_doc` runs after the engine let go of the document, so it finds this grant
         self.eng.doc_entry(doc).map_err(|_| GONE.to_string())?;
         docs.entry(doc).or_insert_with(|| Arc::new(Grant { id: random_id(12), doc, closed: AtomicBool::new(false) }));
+        drop(docs);
         *app.level.lock().unwrap() = level;
         app.refused.lock().unwrap().remove(&doc);
         Ok(())
@@ -605,9 +632,11 @@ impl Connect {
         let path = self.eng.doc_entry(doc).map_err(|_| GONE)?.path();
         let name = file_name(&path);
         let out = (|| {
+            let _one = (tool.class != Class::Read).then(|| self.changing.lock().unwrap_or_else(|e| e.into_inner()));
             // the text as it is now, not as an earlier call saw it
             let text = text_for(&self.eng, &self.hub, doc)?;
             let host = (self.host)(doc, &app.name);
+            let unchanged = || self.eng.doc_entry(doc).is_ok_and(|e| e.generation() == text.rev);
             let ctx = CallCtx { name: &name, selection: None, text: &text, host: &*host };
             let g = Gate {
                 tools: &self.hub.codex().tool_registry(),
@@ -616,6 +645,7 @@ impl Connect {
                 cancel: &app.ended,
                 closed: &grant.closed,
                 approval_ms: self.decision.as_millis() as u64,
+                unchanged: Some(&unchanged),
             };
             let mut page = self.view.lock().unwrap().filter(|v| v.0 == doc).map_or(0, |v| v.1);
             let sink: Sink = {
@@ -629,9 +659,13 @@ impl Connect {
         }
         match out {
             Ok(mut o) => {
-                // there is no question here a selection could have come with
-                if tool.name == "get_document_info" {
-                    o.text = o.text.replace("selection: none\n", "");
+                // what is said for a chat in Inkwell and is not so out here
+                match tool.name.as_str() {
+                    "get_document_info" => o.text = o.text.replace("selection: none\n", ""),
+                    _ if tool.class != Class::Read => {
+                        o.text = o.text.replace(super::actions::STALE, "").replace(" (the Review in Redact button under your answer)", "");
+                    }
+                    _ => {}
                 }
                 Ok(o)
             }
@@ -790,7 +824,7 @@ fn write_config(dir: &Path, on: bool) -> std::io::Result<()> {
 
 fn write_endpoint(dir: &Path, port: u16, token: &str) -> std::io::Result<()> {
     std::fs::create_dir_all(dir)?;
-    replace(dir, ENDPOINT, json!({ "port": port, "token": token }).to_string().as_bytes())
+    replace(dir, ENDPOINT, json!({ "port": port, "token": token, "pid": std::process::id() }).to_string().as_bytes())
 }
 
 /// Written new and private under a random name, then put in place: never through a link someone planted, and

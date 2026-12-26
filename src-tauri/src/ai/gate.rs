@@ -39,6 +39,8 @@ pub(super) struct Gate<'a> {
     pub closed: &'a AtomicBool,
     /// How long a card may wait, in ms.
     pub approval_ms: u64,
+    /// Asked after Apply: is the document still the one the card was about? `None`: not asked.
+    pub unchanged: Option<&'a dyn Fn() -> bool>,
 }
 
 /// What one call works against, with or without a chat behind it.
@@ -152,6 +154,11 @@ pub(super) fn run_call(
         if let Some(text) = text {
             act(ActState::Rejected, why.map(str::to_string));
             return Err(text.into());
+        }
+        if gate.unchanged.is_some_and(|same| !same()) {
+            let e = "The document changed while the question was on screen, so nothing was done. Read it again and ask again.".to_string();
+            act(ActState::Failed, Some(e.clone()));
+            return Err(e);
         }
     }
     act(ActState::Running, None);

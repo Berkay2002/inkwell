@@ -11,7 +11,7 @@
 //! images), not a layout-exact one.
 
 mod create;
-mod docx;
+pub(crate) mod docx;
 mod export;
 mod flow;
 mod rtf;

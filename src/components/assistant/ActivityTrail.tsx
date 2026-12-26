@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { touchedRedaction, trailSummary, waiting } from "../../lib/activity";
-import type { Msg } from "../../lib/aiStore";
+import { useAi, type Msg } from "../../lib/aiStore";
 import { useRedact } from "../../lib/redact";
 import { useStore } from "../../store";
 import { ApprovalCard } from "./ApprovalCard";
@@ -67,7 +67,7 @@ export function ActivityTrail({ doc, m, worked = false }: { doc: number; m: Msg;
         </div>
       )}
       {cards.map((a) => (
-        <ApprovalCard key={a.id} doc={doc} a={a} />
+        <ApprovalCard key={a.id} a={a} decide={(allow) => useAi.getState().decide(doc, a.id, allow)} />
       ))}
     </div>
   );

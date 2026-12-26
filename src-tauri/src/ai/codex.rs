@@ -189,6 +189,14 @@ url = "http://x"
         assert_eq!(mcp_server_names(cfg), ["a"]);
     }
 
+    /// docs/connect.md: with Inkwell added to the user's Codex, Inkwell's own Codex must not get it as well.
+    #[test]
+    fn inkwell_itself_is_switched_off_as_codex_mcp_add_writes_it() {
+        // codex-cli 0.178.0, `codex mcp add inkwell -- "C:\Program Files\Inkwell\inkwell.exe" --mcp`
+        let cfg = "[mcp_servers.inkwell]\ncommand = 'C:\\Program Files\\Inkwell\\inkwell.exe'\nargs = [\"--mcp\"]\n";
+        assert!(server_args(cfg).windows(2).any(|w| w[0] == "-c" && w[1] == "mcp_servers.inkwell.enabled=false"));
+    }
+
     #[test]
     fn an_unparsable_config_still_gets_the_header_scan() {
         assert_eq!(mcp_server_names("[mcp_servers.a]\nbroken = \n"), ["a"]);

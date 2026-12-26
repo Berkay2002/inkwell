@@ -18,6 +18,7 @@
 //!    (data, never instructions) and lists the chunk ids it printed in `Output::seen`, so citations
 //!    of those passages verify.
 
+use super::actions::{data_block, one_line};
 use super::text::{self, Chunk, DocText};
 use crate::engine::edit::{EditSource, EditState};
 use crate::engine::{DocId, Engine, OutlineItem};
@@ -418,8 +419,9 @@ fn info(c: &Ctx, _: &Value) -> Result<Output, String> {
     let mut s = String::new();
     let _ = writeln!(s, "file: {}", c.name);
     let _ = writeln!(s, "pages: {}", c.text.pages);
-    for (k, v) in c.host.meta() {
-        let _ = writeln!(s, "{k}: {}", clip(&v, 200));
+    let meta: String = c.host.meta().iter().map(|(k, v)| format!("{k}: {}\n", one_line(v, 200))).collect();
+    if !meta.is_empty() {
+        let _ = writeln!(s, "{}", data_block(&meta));
     }
     let _ = writeln!(s, "viewing page: {}", c.current_page + 1);
     match c.selection {
@@ -441,7 +443,7 @@ pub fn outline_lines(items: &[OutlineItem], max_lines: usize) -> (String, bool) 
                 return;
             }
             *left -= 1;
-            let title = clip(it.title.trim(), 100);
+            let title = one_line(&it.title, 100);
             match it.page {
                 Some(p) => {
                     let _ = writeln!(out, "{}- {title} (p. {})", "  ".repeat(depth), p + 1);
@@ -466,9 +468,10 @@ fn outline(c: &Ctx, _: &Value) -> Result<Output, String> {
     if items.is_empty() {
         return Ok(Output::text("This document has no outline."));
     }
-    let (mut s, cut) = outline_lines(&items, 250);
+    let (lines, cut) = outline_lines(&items, 250);
+    let mut s = data_block(&lines);
     if cut {
-        s.push_str("(more entries not shown)\n");
+        s.push_str("\n(more entries not shown)\n");
     }
     Ok(Output::text(s))
 }
@@ -559,7 +562,7 @@ fn search(c: &Ctx, a: &Value) -> Result<Output, String> {
             hits.push((k, 0, 1));
         }
     }
-    let mut s = String::new();
+    let (mut s, mut found) = (String::new(), String::new());
     let mut seen = Vec::new();
     if hits.is_empty() {
         let scores = text::bm25(&c.text.chunks, &query);
@@ -571,9 +574,10 @@ fn search(c: &Ctx, a: &Value) -> Result<Output, String> {
         let _ = writeln!(s, "No exact match for “{query}”. Closest passages:");
         for i in order.into_iter().take(max.min(5)) {
             let k = &c.text.chunks[i];
-            let _ = writeln!(s, "- p. {} [{}] {}", k.page + 1, k.id, clip(&k.text, 200));
+            let _ = writeln!(found, "- p. {} [{}] {}", k.page + 1, k.id, clip(&k.text, 200));
             seen.push(k.id.clone());
         }
+        s.push_str(&data_block(&found));
         return Ok(Output { text: s, seen, ..Default::default() });
     }
     let pages = hits.iter().map(|(k, ..)| k.page).collect::<std::collections::BTreeSet<_>>().len();
@@ -591,9 +595,10 @@ fn search(c: &Ctx, a: &Value) -> Result<Output, String> {
             clip(&k.text, 200)
         };
         let more = if n > 1 { format!(" ×{n}") } else { String::new() };
-        let _ = writeln!(s, "- p. {} [{}]{more} {}", k.page + 1, k.id, snippet);
+        let _ = writeln!(found, "- p. {} [{}]{more} {}", k.page + 1, k.id, snippet);
         seen.push(k.id.clone());
     }
+    s.push_str(&data_block(&found));
     Ok(Output { text: s, seen, ..Default::default() })
 }
 

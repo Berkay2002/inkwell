@@ -802,6 +802,7 @@ impl Assistant {
             cancel: &session.cancel,
             closed: &session.closed,
             approval_ms: self.approval_ms.load(Ordering::SeqCst),
+            unchanged: None,
         };
         let call = gate::CallCtx { name: &ctx.req.name, selection: ctx.req.selection.as_ref(), text: ctx.text, host: ctx.host };
         let out = gate::run_call(&g, call_id, name, &args, &call, page, sink);

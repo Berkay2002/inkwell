@@ -24,7 +24,7 @@ const CALL: Duration = Duration::from_secs(75);
 const MAX_REPLY: u64 = 64 << 20;
 
 pub(super) const OFF: &str = "Use from other apps is turned off in Inkwell's settings. Tell the user: they can turn it on in \
-                   Inkwell under Settings, Use Inkwell from other apps.";
+                   Inkwell: Home, the gear, Use Inkwell from other apps.";
 pub(super) const NOT_OPEN: &str = "Inkwell is not running. Tell the user: open the document in Inkwell first.";
 const ENDED: &str = "The user disconnected this app in Inkwell, so it cannot reach their documents any more. Do not try \
                      again; tell the user they can restart this app (or start a new session) to connect again.";
@@ -133,6 +133,10 @@ impl Bridge {
 
     fn connect(&self) -> Option<Link> {
         let at: Value = serde_json::from_slice(&std::fs::read(self.dir.join(ENDPOINT)).ok()?).ok()?;
+        // left by a crash: whoever has that port now is not Inkwell
+        if at["pid"].as_u64().is_some_and(|p| !running(p as u32)) {
+            return None;
+        }
         let port = u16::try_from(at["port"].as_u64()?).ok()?;
         let token = at["token"].as_str()?.to_string();
         let hello = json!({ "jsonrpc": "2.0", "id": 0, "method": "initialize", "params": *self.hello.lock().unwrap() });
@@ -159,6 +163,27 @@ impl Bridge {
         });
         Some(Link { port, token, session, alive, stream: conn })
     }
+}
+
+/// False only when there surely is no such process.
+#[cfg(windows)]
+fn running(pid: u32) -> bool {
+    use windows_sys::Win32::Foundation::{CloseHandle, ERROR_INVALID_PARAMETER, GetLastError};
+    use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+    // SAFETY: the handle is only checked and closed.
+    unsafe {
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if h.is_null() {
+            return GetLastError() != ERROR_INVALID_PARAMETER;
+        }
+        CloseHandle(h);
+        true
+    }
+}
+
+#[cfg(not(windows))]
+fn running(_: u32) -> bool {
+    true
 }
 
 fn write_line(out: &Mutex<impl Write>, v: &Value) {

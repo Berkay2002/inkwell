@@ -89,6 +89,8 @@ enum SaveKind {
     /// Form data: XFDF, FDF, JSON, CSV, tab text or XML.
     FormData,
     Csv,
+    /// The extension for Claude Desktop.
+    Mcpb,
     /// No filter: print-to-file output whose format the printer driver decides.
     Any,
 }
@@ -170,6 +172,7 @@ async fn pick_save(
                 .add_filter("Tab-delimited text", &["txt"])
                 .add_filter("XML", &["xml"]),
             SaveKind::Csv => d.add_filter("CSV (spreadsheet)", &["csv"]),
+            SaveKind::Mcpb => d.add_filter("Claude Desktop extension", &["mcpb"]),
             SaveKind::Any => d,
         };
         if let Some(dir) = near.as_deref().and_then(|p| std::path::Path::new(p).parent()) {
@@ -1405,9 +1408,12 @@ pub fn run() {
             ai::connect::app::connect_state,
             ai::connect::app::connect_enable,
             ai::connect::app::connect_answer,
+            ai::connect::app::connect_decide,
             ai::connect::app::connect_level,
             ai::connect::app::connect_end,
             ai::connect::app::connect_view,
+            ai::connect::app::connect_exe,
+            ai::connect::app::connect_save_extension,
         ])
         .setup(move |app| {
             #[cfg(windows)]

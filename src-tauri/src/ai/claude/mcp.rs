@@ -17,7 +17,7 @@ use std::net::{Shutdown, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// What the handler gets: tool name, arguments, and the id the model gave the call (Claude Code puts
 /// it in `_meta`), which the activity trail and the approval card use.
@@ -56,8 +56,10 @@ impl Service for Tools {
 
 const MAX_HEADER: usize = 16 * 1024;
 const MAX_BODY: usize = 2 * 1024 * 1024;
-/// A request line that does not arrive in this time is dropped (a connection that never speaks).
-const READ_TIMEOUT: Duration = Duration::from_secs(15);
+/// A request that is not all here in this time is dropped (a connection that never speaks, or a byte at a time).
+const READ_TIMEOUT: Duration = Duration::from_secs(10);
+/// So is a client that does not take its answer.
+const WRITE_TIMEOUT: Duration = Duration::from_secs(15);
 /// Connections served at once; more are dropped unanswered.
 const MAX_CONNECTIONS: usize = 128;
 
@@ -169,9 +171,25 @@ impl Request {
     }
 }
 
+/// The connection, read until one moment for the whole request.
+struct Within {
+    conn: TcpStream,
+    until: Instant,
+}
+
+impl Read for Within {
+    fn read(&mut self, b: &mut [u8]) -> std::io::Result<usize> {
+        let left = self.until.saturating_duration_since(Instant::now());
+        // a zero timeout would mean none
+        self.conn.set_read_timeout(Some(left.max(Duration::from_millis(1))))?;
+        self.conn.read(b)
+    }
+}
+
 fn read_request(conn: &TcpStream) -> Result<Request, (u16, &'static str)> {
     // a line that never ends must not fill the memory: the limit is lifted to the body's once its length is known
-    let mut r = BufReader::new(conn.try_clone().map_err(|_| (500, "io"))?.take(MAX_HEADER as u64));
+    let conn = Within { conn: conn.try_clone().map_err(|_| (500, "io"))?, until: Instant::now() + READ_TIMEOUT };
+    let mut r = BufReader::new(conn.take(MAX_HEADER as u64));
     let mut line = String::new();
     r.read_line(&mut line).map_err(|_| (400, "bad request"))?;
     let mut parts = line.split_whitespace();
@@ -201,7 +219,7 @@ fn read_request(conn: &TcpStream) -> Result<Request, (u16, &'static str)> {
     Ok(Request { body: read_body(&mut r, &req)?, ..req })
 }
 
-fn read_body(r: &mut BufReader<std::io::Take<TcpStream>>, req: &Request) -> Result<Vec<u8>, (u16, &'static str)> {
+fn read_body(r: &mut BufReader<std::io::Take<Within>>, req: &Request) -> Result<Vec<u8>, (u16, &'static str)> {
     let len: usize = req.header("content-length").and_then(|v| v.parse().ok()).unwrap_or(0);
     if len > MAX_BODY {
         return Err((413, "body too large"));
@@ -213,10 +231,11 @@ fn read_body(r: &mut BufReader<std::io::Take<TcpStream>>, req: &Request) -> Resu
 }
 
 fn write_response(conn: &mut TcpStream, status: u16, body: Option<&Value>) {
-    respond(conn, status, body, None)
+    respond(conn, status, body, None, &AtomicBool::new(false))
 }
 
-fn respond(conn: &mut TcpStream, status: u16, body: Option<&Value>, session: Option<&str>) {
+/// `stopped` ends a long answer half way: a page picture must not go on after the user switched off.
+fn respond(conn: &mut TcpStream, status: u16, body: Option<&Value>, session: Option<&str>, stopped: &AtomicBool) {
     let reason = match status {
         200 => "OK",
         202 => "Accepted",
@@ -238,8 +257,14 @@ fn respond(conn: &mut TcpStream, status: u16, body: Option<&Value>, session: Opt
         head.push_str(&format!("Mcp-Session-Id: {s}\r\n"));
     }
     head.push_str("\r\n");
-    let _ = conn.write_all(head.as_bytes());
-    let _ = conn.write_all(&data);
+    let _ = conn.set_write_timeout(Some(WRITE_TIMEOUT));
+    let mut sent = conn.write_all(head.as_bytes());
+    for (i, part) in data.chunks(64 * 1024).enumerate() {
+        if sent.is_err() || (i > 0 && stopped.load(Ordering::SeqCst)) {
+            break;
+        }
+        sent = conn.write_all(part);
+    }
     let _ = conn.flush();
     let _ = conn.shutdown(Shutdown::Both);
 }
@@ -248,7 +273,6 @@ fn serve(mut conn: TcpStream, port: u16, token: &str, stopped: &AtomicBool, serv
     // Winsock gives an accepted socket the listener's non-blocking mode: reads would fail with
     // WouldBlock whenever the request is not there yet
     let _ = conn.set_nonblocking(false);
-    let _ = conn.set_read_timeout(Some(READ_TIMEOUT));
     let req = match read_request(&conn) {
         Ok(r) => r,
         Err((code, _)) => return write_response(&mut conn, code, None),
@@ -291,9 +315,9 @@ fn serve(mut conn: TcpStream, port: u16, token: &str, stopped: &AtomicBool, serv
                 Err(_) => return write_response(&mut conn, 400, None),
             };
             match service.message(session, &msg) {
-                Reply::Body(Some(reply)) => write_response(&mut conn, 200, Some(&reply)),
+                Reply::Body(Some(reply)) => respond(&mut conn, 200, Some(&reply), None, stopped),
                 Reply::Body(None) => write_response(&mut conn, 202, None),
-                Reply::Hello { body, session } => respond(&mut conn, 200, Some(&body), Some(&session)),
+                Reply::Hello { body, session } => respond(&mut conn, 200, Some(&body), Some(&session), stopped),
                 Reply::Unknown => write_response(&mut conn, 404, None),
             }
         }

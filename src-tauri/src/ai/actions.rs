@@ -31,7 +31,7 @@ const MAX_LIST: usize = 150;
 const MAX_REGEX: usize = 200;
 
 /// Said after every change: the turn's text cache is from before it.
-const STALE: &str = "Text and search results you read earlier in this turn show the document as it was before \
+pub(super) const STALE: &str = "Text and search results you read earlier in this turn show the document as it was before \
                      this change; ask the user to ask again if you need the new text.";
 
 const SIGNED: &str = "This document is digitally signed, so this change would invalidate the signature. Tell the user; \

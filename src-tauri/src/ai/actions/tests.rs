@@ -609,6 +609,12 @@ fn a_password_field_is_listed_without_its_value_and_is_never_filled() {
     let e = err_of(&h, "fill_form_fields", json!({ "fields": [{ "field": "Full name", "value": "x" }] }));
     assert!(e.contains("password field"), "{e}");
     assert_eq!((rev(&h), steps(&h)), (r, s));
+    // nor through the page itself, which is drawn for the user, for get_text and for get_page_image alike
+    let text = || crate::ai::text::extract(&h.eng, h.doc).unwrap().chunks.iter().map(|c| c.text.clone()).collect::<String>();
+    assert!(!text().contains("hunter2"), "the box was made a password after it was filled");
+    forms::set_value_one(&h.eng, h.doc, f.page, f.xref, &forms::FieldValue::Text("hunter34".into()), EditSource::User).unwrap();
+    assert_eq!(name_value(&h), "hunter34", "the value itself is kept");
+    assert!(!text().contains("hunter34") && text().contains("********"), "{}", text());
 }
 
 #[test]

@@ -2911,6 +2911,7 @@ pdf_write_widget_appearance(fz_context *ctx, pdf_annot *annot, fz_buffer *buf,
 	{
 		int ff = pdf_field_flags(ctx, annot->obj);
 		char *format = NULL;
+		char *stars = NULL;
 		const char *text = NULL;
 		if (!annot->ignore_trigger_events)
 		{
@@ -2924,10 +2925,25 @@ pdf_write_widget_appearance(fz_context *ctx, pdf_annot *annot, fz_buffer *buf,
 		{
 			text = pdf_field_value(ctx, annot->obj);
 		}
+		fz_var(stars);
 		fz_try(ctx)
+		{
+			/* Inkwell: a password is drawn as asterisks, never as itself (page text and pictures are read by others) */
+			if ((ff & PDF_TX_FIELD_IS_PASSWORD) && text)
+			{
+				int n = fz_utflen(text);
+				stars = fz_malloc(ctx, (size_t)n + 1);
+				memset(stars, '*', n);
+				stars[n] = 0;
+				text = stars;
+			}
 			pdf_write_tx_widget_appearance(ctx, annot, buf, rect, bbox, matrix, res, text, ff);
+		}
 		fz_always(ctx)
+		{
+			fz_free(ctx, stars);
 			fz_free(ctx, format);
+		}
 		fz_catch(ctx)
 			fz_rethrow(ctx);
 	}

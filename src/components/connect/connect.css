@@ -23,12 +23,14 @@
   background: var(--diff-add);
 }
 .cn-name {
+  color: inherit;
+  font: inherit;
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.cn-chip button {
+.cn-chip .cn-x {
   display: grid;
   place-items: center;
   flex: none;
@@ -37,26 +39,24 @@
   color: var(--text-2);
   border-radius: 50%;
 }
-.cn-chip button:hover {
+.cn-chip .cn-x:hover {
   color: var(--text);
   background: var(--surface-2);
 }
 
 .cn-stack {
   position: fixed;
-  top: 82px;
-  right: 0;
+  top: 94px;
+  right: 20px;
   z-index: 19;
   display: flex;
   flex-direction: column;
   gap: 12px;
-  /* room for the cards' shadow, which the scroll box would cut */
-  padding: 12px 20px 28px;
-  width: min(400px, 100vw);
-  max-height: calc(100vh - 82px);
-  overflow-y: auto;
+  width: min(360px, calc(100vw - 40px));
 }
 .cn-card {
+  max-height: calc(100vh - 150px);
+  overflow-y: auto;
   color: var(--text);
   background: var(--surface);
   box-shadow: var(--shadow-3);
@@ -64,4 +64,217 @@
 .cn-card strong {
   font-weight: 600;
   overflow-wrap: anywhere;
+}
+.cn-card .cn-dim,
+.cn-more {
+  margin: 0 0 12px;
+  font-size: 12px;
+  color: var(--ax-dim);
+}
+.cn-more {
+  align-self: flex-end;
+  margin: 0;
+  padding: 3px 10px;
+  background: var(--surface);
+  border-radius: var(--radius-pill);
+  box-shadow: var(--shadow-3);
+}
+.cn-card .cn-in {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  margin: 12px 0 0;
+  font-size: 12px;
+  color: var(--ax-dim);
+}
+.cn-in strong {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.cn-in button {
+  flex: none;
+  margin-left: auto;
+}
+.cn-card .ax-approve-what,
+.cn-card .ax-approve-where {
+  max-height: 30vh;
+  overflow-y: auto;
+  overflow-wrap: anywhere;
+}
+.cn-levels {
+  display: grid;
+  gap: 8px;
+  margin: 0 0 14px;
+  padding: 0;
+  border: 0;
+}
+.cn-levels label {
+  display: flex;
+  gap: 9px;
+  cursor: pointer;
+}
+.cn-levels input {
+  flex: none;
+  width: 15px;
+  height: 15px;
+  margin: 2px 0 0;
+  accent-color: var(--accent);
+}
+.cn-levels small {
+  display: block;
+  margin-top: 1px;
+  font-size: 12px;
+  color: var(--ax-dim);
+}
+
+/* The settings page. */
+.st-body.cn-body {
+  padding: 16px 20px 20px;
+  line-height: 1.5;
+}
+.cn-body small {
+  font-size: 12px;
+  color: var(--text-2);
+}
+.cn-body .hx-switch-row.cn-switch {
+  align-items: flex-start;
+  gap: 12px;
+  cursor: pointer;
+}
+.cn-switch strong,
+.cn-switch small {
+  display: block;
+}
+.cn-switch strong {
+  font-weight: 600;
+}
+.cn-switch small {
+  margin-top: 2px;
+}
+.cn-body .st-cat {
+  margin: 22px 0 8px;
+}
+.cn-error {
+  margin: 12px 0 0;
+  color: var(--danger);
+}
+.cn-seg {
+  margin: 0;
+}
+.cn-steps {
+  display: grid;
+  gap: 12px;
+  margin: 14px 0 0;
+  padding: 0 0 0 20px;
+}
+.cn-steps li::marker {
+  color: var(--text-2);
+}
+.cn-steps small {
+  display: block;
+  margin-top: 6px;
+}
+.cn-act {
+  gap: 10px;
+  margin-top: 8px;
+}
+.cn-act small {
+  margin: 0;
+}
+.cn-steps details {
+  margin-top: 6px;
+}
+.cn-steps summary {
+  width: fit-content;
+  font-size: 12px;
+  color: var(--text-2);
+  cursor: pointer;
+}
+.cn-cmd {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  margin-top: 8px;
+  padding: 8px 8px 8px 12px;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+}
+.cn-cmd pre {
+  flex: 1;
+  min-width: 0;
+  margin: 0;
+  padding: 5px 0;
+  font-family: var(--mono, ui-monospace, Consolas, monospace);
+  font-size: 12px;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+.cn-cmd button {
+  flex: none;
+}
+.cn-state {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 14px 0 0;
+  font-size: 12px;
+  color: var(--text-2);
+}
+.cn-state .cn-dot {
+  background: var(--border-strong);
+}
+.cn-state.on {
+  color: var(--text);
+}
+.cn-state.on .cn-dot {
+  background: var(--diff-add);
+}
+.cn-none {
+  margin: 0;
+  color: var(--text-2);
+}
+.cn-apps {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.cn-app {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 0;
+  border-top: 1px solid var(--border);
+}
+.cn-app:first-child {
+  border-top: 0;
+}
+.cn-who {
+  flex: 1;
+  min-width: 0;
+}
+.cn-who strong,
+.cn-who small {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.cn-who strong {
+  font-weight: 600;
+}
+.cn-pick {
+  flex: none;
+  height: 28px;
+  padding: 0 8px;
+  color: var(--text);
+  font: inherit;
+  font-size: 12px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 14px;
 }

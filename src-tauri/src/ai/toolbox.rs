@@ -967,7 +967,7 @@ fn check_preflight(c: &Ctx, a: &Value) -> Result<Output, String> {
     }
     match &report.claimed {
         Some(claim) => {
-            let _ = writeln!(s, ". The file claims {claim}.");
+            let _ = writeln!(s, ". The file claims {}.", crate::ai::text::defang(&super::actions::one_line(claim, 80)));
         }
         None => s.push_str(". The file claims no standard.\n"),
     }
