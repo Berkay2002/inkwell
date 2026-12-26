@@ -1,12 +1,16 @@
 //! Finding the user's Codex CLI and starting `codex app-server` lean (no MCP servers, no skills,
-//! no tools): the prompt shrinks from ~17k to ~7k tokens and nothing from the user's own setup
-//! (notify hook, memories, MCP servers) fires for a PDF question.
+//! no tools): nothing from the user's own setup (notify hook, memories, MCP servers) fires for a PDF question.
+//!
+//! Codex 0.180 has `isolatedDynamicTools` for this (chat.rs `ensure_thread`): the model then gets Inkwell's
+//! tools and instructions and nothing else. 0.159 and 0.178 ignore that field, so the settings below stay for them.
+//! What is left there: exec's runtime (no fs/net/process), clock, wait, request_user_input, an apply_patch without
+//! an environment to run in, and the text of the user's own `~/.codex/AGENTS.md`.
 
 use super::rpc::SpawnSpec;
 use std::path::PathBuf;
 
-/// codex 0.159 `-c key=value` overrides (same list Red Pen proved out). Unknown keys are ignored,
-/// so this survives CLI updates.
+/// `-c key=value` overrides, checked with codex 0.159, 0.178 and 0.180. 0.159 ignores a key it doesn't know;
+/// 0.178 and 0.180 refuse to start, see `without_refused`.
 const LEAN: &[&str] = &[
     "project_doc_max_bytes=0",
     "skills.include_instructions=false",
@@ -22,6 +26,8 @@ const LEAN: &[&str] = &[
     "features.memories=false",
     "features.guardian_approval=false",
     "features.prevent_idle_sleep=false",
+    // no spawn_agent and its family, nor the text about them (`features.multi_agent=false` leaves both)
+    "agents.enabled=false",
 ];
 
 const OFF_FEATURES: &[&str] = &[
@@ -44,10 +50,6 @@ const OFF_FEATURES: &[&str] = &[
     "worktrees",
     // NOT "code_mode_host": codex 0.159 reaches dynamic tools through it. With it off the model is told
     // "tool host is disabled" and never sends `item/tool/call` (checked against the real server).
-    // Still exposed in 0.159 with no switch found: exec's runtime (no fs/net/process), clock, wait,
-    // request_user_input (unavailable in Default mode) and spawn_agent (`multi_agent=false` doesn't drop it;
-    // `agents.max_threads=0` breaks startup). Sub-agents are read-only and get no Inkwell tools; Stop and
-    // close unsubscribe the threads named in the turn's `collabAgentToolCall` items (chat.rs `interrupt`).
     "realtime_conversation",
     "shell_tool",
     "unified_exec",
@@ -142,6 +144,24 @@ pub fn server_args(config: &str) -> Vec<String> {
     a
 }
 
+/// Codex ended at once because it doesn't know one of the settings above (a later version dropped it): takes that
+/// one out, so it can be started again. Not for an MCP server's setting: without it that server would run.
+pub fn without_refused(args: &mut Vec<String>, stderr: &str) -> bool {
+    let Some(key) = stderr.split("unknown configuration field `").nth(1).and_then(|s| s.split('`').next()) else {
+        return false;
+    };
+    let ours = LEAN.iter().any(|o| o.split('=').next() == Some(key))
+        || key.strip_prefix("features.").is_some_and(|f| OFF_FEATURES.contains(&f));
+    let at = args.windows(2).position(|w| w[0] == "-c" && w[1].split('=').next() == Some(key));
+    match at {
+        Some(i) if ours => {
+            args.drain(i..i + 2);
+            true
+        }
+        _ => false,
+    }
+}
+
 pub fn spawn_spec() -> Option<SpawnSpec> {
     let program = resolve_binary()?;
     let config = std::fs::read_to_string(codex_home().join("config.toml")).unwrap_or_default();
@@ -195,6 +215,27 @@ url = "http://x"
         // codex-cli 0.178.0, `codex mcp add inkwell -- "C:\Program Files\Inkwell\inkwell.exe" --mcp`
         let cfg = "[mcp_servers.inkwell]\ncommand = 'C:\\Program Files\\Inkwell\\inkwell.exe'\nargs = [\"--mcp\"]\n";
         assert!(server_args(cfg).windows(2).any(|w| w[0] == "-c" && w[1] == "mcp_servers.inkwell.enabled=false"));
+    }
+
+    #[test]
+    fn only_a_setting_of_our_own_is_taken_out_when_codex_refuses_it() {
+        // codex-cli 0.178.0 and 0.180.0, word for word
+        let said = |k: &str| {
+            format!("Error: unknown configuration field `{k}` for -c/--config. Use a dedicated flag or set the key in config.toml.")
+        };
+        let all = server_args("[mcp_servers.a]\n");
+        for key in ["features.worktrees", "agents.enabled", "history.persistence"] {
+            let mut a = all.clone();
+            assert!(without_refused(&mut a, &said(key)), "{key}");
+            assert_eq!(a.len(), all.len() - 2);
+            assert!(!a.iter().any(|x| x.starts_with(key)), "{key}");
+            assert!(!without_refused(&mut a, &said(key)), "a second refusal of {key} must not start a loop");
+        }
+        for other in [said("mcp_servers.a.enabled"), said("something.else"), "Error: no such model".into(), String::new()] {
+            let mut a = all.clone();
+            assert!(!without_refused(&mut a, &other), "{other}");
+            assert_eq!(a, all);
+        }
     }
 
     #[test]

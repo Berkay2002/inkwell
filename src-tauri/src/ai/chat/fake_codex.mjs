@@ -11,8 +11,10 @@
 //   grandchild    starts a child process of its own at initialize and logs its pid
 //   tools=<json>  before answering, calls the dynamic tools listed as
 //                 [{"tool": "get_text", "arguments": {...}, "delay": ms}] one by one (a server request
-//                 `item/tool/call`), logs each reply, and cites a passage found in the replies;
-//                 a step {"spawn": "<thread id>"} announces a sub-agent thread instead of calling a tool
+//                 `item/tool/call`), logs each reply, and cites a passage found in the replies
+//   picky         does not start with a setting it doesn't know (`-c features.worktrees=false`), like codex 0.178
+//   no-isolated   refuses thread/start.isolatedDynamicTools
+//   no-dynamic    refuses thread/start.dynamicTools
 import { spawn } from "node:child_process";
 import fs from "node:fs";
 import readline from "node:readline";
@@ -21,6 +23,10 @@ const mode = process.argv[2] ?? "ok";
 const flag = process.argv[3];
 const script = mode.startsWith("tools=") ? JSON.parse(mode.slice(6)) : null;
 let experimental = false;
+if (mode === "picky" && process.argv.includes("features.worktrees=false")) {
+  process.stderr.write("Error: unknown configuration field `features.worktrees` for -c/--config. Use a dedicated flag or set the key in config.toml.\n");
+  process.exit(1);
+}
 let srvIds = -1; // server request ids start at 0, like codex's
 let threads = 0;
 let turns = 0;
@@ -79,8 +85,12 @@ readline.createInterface({ input: process.stdin }).on("line", (line) => {
     case "thread/start": {
       const id = `thr-${++threads}`;
       const names = (p.dynamicTools ?? []).map((t) => t.name).join(",");
-      log(`thread/start ${id} sandbox=${p.sandbox} approval=${p.approvalPolicy} ephemeral=${p.ephemeral} envs=${JSON.stringify(p.environments)} model=${p.model ?? "-"} tools=${names}`);
-      if (p.dynamicTools && !experimental) {
+      log(`thread/start ${id} sandbox=${p.sandbox} approval=${p.approvalPolicy} ephemeral=${p.ephemeral} envs=${JSON.stringify(p.environments)} model=${p.model ?? "-"} isolated=${p.isolatedDynamicTools === true} developer=${JSON.stringify(p.developerInstructions)} tools=${names}`);
+      if (mode === "no-isolated" && p.isolatedDynamicTools) {
+        out({ id: m.id, error: { code: -32600, message: "isolated dynamic tools are not available" } });
+        break;
+      }
+      if (p.dynamicTools && (!experimental || mode === "no-dynamic")) {
         out({ id: m.id, error: { code: -32600, message: "thread/start.dynamicTools requires experimentalApi capability" } });
         break;
       }
@@ -140,18 +150,6 @@ async function runTurn(id, p) {
   let toolText = "";
   for (const step of script ?? []) {
     if (step.delay) await sleep(step.delay);
-    if (step.spawn) {
-      // the model started a sub-agent (collab tool): its thread id is only seen here
-      out({
-        method: "item/started",
-        params: {
-          threadId: tid,
-          turnId: turn,
-          item: { type: "collabAgentToolCall", id: `agent-${step.spawn}`, tool: "spawnAgent", status: "inProgress", receiverThreadIds: [step.spawn] },
-        },
-      });
-      continue;
-    }
     const cid = `c${srvIds + 2}`;
     out({ method: "item/started", params: { threadId: tid, turnId: turn, item: { type: "agentMessage", id: cid, text: "", phase: "commentary" } } });
     out({ method: "item/agentMessage/delta", params: { threadId: tid, turnId: turn, itemId: cid, delta: "Let me look. " } });

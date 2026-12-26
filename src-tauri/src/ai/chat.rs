@@ -176,9 +176,6 @@ struct Session {
     state: Mutex<SessionState>,
     /// Tool calls waiting for Apply / Reject, by call id.
     approvals: Mutex<HashMap<String, Sender<bool>>>,
-    /// Threads of sub-agents the model started (`spawn_agent` cannot be switched off): Stop and
-    /// close unsubscribe them too, which makes the server unload them.
-    children: Mutex<Vec<String>>,
     /// The permission mode every tool call is checked against. Set when a question starts and by
     /// `set_permissions`, so tightening it mid-turn applies to the very next call.
     mode: Mutex<Mode>,
@@ -293,21 +290,26 @@ impl Assistant {
         if let Some(s) = self.live_server() {
             return Ok(s); // another thread started it while this one waited
         }
-        let spec = (self.spec)().ok_or_else(|| Failure {
+        let mut spec = (self.spec)().ok_or_else(|| Failure {
             message: "The Codex CLI is not installed.".into(),
             hint: Some("install"),
         })?;
-        let client = Client::spawn(&spec)?;
         // `experimentalApi` is what lets `thread/start` carry `dynamicTools` (codex refuses it otherwise).
         let init = json!({
             "clientInfo": { "name": "inkwell", "title": "Inkwell", "version": env!("CARGO_PKG_VERSION") },
             "capabilities": { "experimentalApi": true },
         });
-        let r = client.call("initialize", init, self.call_timeout).and_then(|_| client.notify("initialized", None));
-        if let Err(e) = r {
+        let client = loop {
+            let client = Client::spawn(&spec)?;
+            let r = client
+                .call("initialize", init.clone(), self.call_timeout)
+                .and_then(|_| client.notify("initialized", None));
+            let Err(e) = r else { break client };
             client.kill();
-            return Err(e.into());
-        }
+            if !matches!(e, RpcError::Closed(_)) || !super::codex::without_refused(&mut spec.args, &client.last_words()) {
+                return Err(e.into());
+            }
+        };
         let epoch = self.next_gen.fetch_add(1, Ordering::SeqCst) + 1;
         *self.server.lock().unwrap() = Some(Server { client: client.clone(), epoch });
         Ok((client, epoch))
@@ -454,16 +456,33 @@ impl Assistant {
             "ephemeral": true,
             "sandbox": "read-only",
             "approvalPolicy": "never",
-            // No environment: drops apply_patch and any file/exec access; dynamic tools still work (codex 0.159).
+            // No environment: no file or exec access; dynamic tools still work.
             "environments": [],
             "cwd": std::env::temp_dir().to_string_lossy(),
             "baseInstructions": text::BASE_INSTRUCTIONS,
+            // empty, or the user's own from config.toml would join
+            "developerInstructions": "",
             "dynamicTools": tools::specs(&self.tools.read().unwrap()),
+            // Only the tools and instructions given here. Codex 0.180; an earlier one ignores it (codex.rs).
+            "isolatedDynamicTools": true,
         });
         if let Some(m) = model.filter(|m| !m.is_empty()) {
             p["model"] = json!(m);
         }
-        let r = self.rpc(client, "thread/start", p)?;
+        let refused = |r: &Result<Value, RpcError>, words: &[&str]| {
+            matches!(r, Err(RpcError::Remote { message, .. })
+                if words.iter().any(|w| message.to_lowercase().contains(w)))
+        };
+        let mut r = self.rpc(client, "thread/start", p.clone());
+        if refused(&r, &["isolated"]) {
+            p.as_object_mut().unwrap().remove("isolatedDynamicTools"); // the settings of codex.rs do most of it
+            r = self.rpc(client, "thread/start", p);
+        }
+        if refused(&r, &["experimentalapi", "dynamictools", "dynamic tools"]) {
+            // never a chat without tools: it would answer without having read the document
+            return Err(Failure::new("This Codex version isn't supported yet."));
+        }
+        let r = r?;
         let id = r
             .pointer("/thread/id")
             .and_then(Value::as_str)
@@ -718,17 +737,6 @@ impl Assistant {
                         self.tool_call(id, p, client, session, ctx, &mut page, sink);
                     }
                 }
-                "item/started" | "item/completed"
-                    if p.pointer("/item/type").and_then(Value::as_str) == Some("collabAgentToolCall") =>
-                {
-                    let ids = p.pointer("/item/receiverThreadIds").and_then(Value::as_array);
-                    let mut kids = session.children.lock().unwrap();
-                    for id in ids.into_iter().flatten().filter_map(Value::as_str) {
-                        if !kids.iter().any(|k| k == id) {
-                            kids.push(id.to_string());
-                        }
-                    }
-                }
                 "item/started" if p.pointer("/item/type").and_then(Value::as_str) == Some("agentMessage") => {
                     if p.pointer("/item/phase").and_then(Value::as_str) == Some("commentary") {
                         if let Some(id) = p.pointer("/item/id").and_then(Value::as_str) {
@@ -852,15 +860,9 @@ fn release_thread(client: &Arc<Client>, thread: String) {
 
 fn interrupt(s: &Session) {
     let a = s.active.lock().unwrap().clone();
-    let kids = std::mem::take(&mut *s.children.lock().unwrap());
-    if let Some((client, thread, turn)) = a {
+    if let Some((client, thread, Some(turn))) = a {
         std::thread::spawn(move || {
-            if let Some(turn) = turn {
-                let _ = client.call("turn/interrupt", json!({ "threadId": thread, "turnId": turn }), Duration::from_secs(10));
-            }
-            for k in kids {
-                let _ = client.call("thread/unsubscribe", json!({ "threadId": k }), Duration::from_secs(5));
-            }
+            let _ = client.call("turn/interrupt", json!({ "threadId": thread, "turnId": turn }), Duration::from_secs(10));
         });
     }
 }

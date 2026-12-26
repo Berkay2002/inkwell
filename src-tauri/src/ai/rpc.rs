@@ -114,6 +114,12 @@ impl Client {
         self.stderr_tail.lock().unwrap().iter().cloned().collect::<Vec<_>>().join("\n")
     }
 
+    /// `stderr_tail` of a server that ended by itself: its last lines may still be on their way.
+    pub fn last_words(&self) -> String {
+        std::thread::sleep(Duration::from_millis(200));
+        self.stderr_tail()
+    }
+
     /// Ends the server and everything it started.
     pub fn kill(&self) {
         if let Some(j) = &self.job {

@@ -502,6 +502,39 @@ fn done(ev: &[ChatEvent]) -> &ChatEvent {
     e
 }
 
+/// A later Codex that dropped one of our settings would not start at all (0.178 and later).
+#[test]
+fn a_codex_that_refuses_a_setting_is_started_without_it() {
+    let script = concat!(env!("CARGO_MANIFEST_DIR"), "/src/ai/chat/fake_codex.mjs");
+    let mut args = vec![script.to_string(), "picky".into()];
+    args.extend(crate::ai::codex::server_args("").into_iter().skip(1));
+    let spec = SpawnSpec { program: "node".into(), args, cwd: std::env::temp_dir() };
+    let a = Assistant::with_spec(Box::new(move || Some(spec.clone())), Duration::from_secs(15));
+    done(&run(&a, ask_req("hi?"), contract()));
+}
+
+#[test]
+fn the_thread_is_isolated_and_an_older_codex_still_gets_one() {
+    let a = fake("ok");
+    done(&run(&a, ask_req("hi?"), contract()));
+    let err = stderr(&a);
+    assert!(err.contains("isolated=true developer=\"\" tools=get_document_info"), "{err}");
+
+    let a = fake("no-isolated");
+    done(&run(&a, ask_req("hi?"), contract()));
+    let err = stderr(&a);
+    assert!(err.contains("isolated=false developer=\"\" tools=get_document_info"), "{err}");
+}
+
+#[test]
+fn a_codex_without_dynamic_tools_is_said_to_be_unsupported() {
+    let a = fake("no-dynamic");
+    match run(&a, ask_req("hi?"), contract()).last().unwrap() {
+        ChatEvent::Error { message, .. } => assert_eq!(message, "This Codex version isn't supported yet."),
+        e => panic!("{e:?}"),
+    }
+}
+
 #[test]
 fn codex_gets_the_experimental_capability_and_the_tool_list() {
     let a = fake("ok");
@@ -646,29 +679,6 @@ fn a_timed_out_approval_is_final_even_if_apply_arrives_late() {
     assert_eq!(edits.load(Ordering::SeqCst), 0);
     assert_eq!(states(&ev, "test_edit"), [ActState::Waiting, ActState::Rejected]);
     assert!(stderr(&a).contains("did not answer in time"), "{}", stderr(&a));
-}
-
-/// `spawn_agent` cannot be switched off: Stop must also end the sub-agent threads the model started.
-#[test]
-fn stop_also_unsubscribes_the_sub_agents_of_the_turn() {
-    let a = tool_server(r#"[{"spawn":"kid-1"},{"tool":"test_edit"}]"#);
-    edit_tools(&a);
-    let rx = start(&a, ask_req("go"), contract());
-    let mut ev = Vec::new();
-    loop {
-        let e = rx.recv_timeout(Duration::from_secs(30)).expect("an event within 30 s");
-        if matches!(e, ChatEvent::Activity { state: ActState::Waiting, .. }) {
-            a.cancel(DOC);
-        }
-        let last = matches!(e, ChatEvent::Done { .. } | ChatEvent::Error { .. } | ChatEvent::Cancelled);
-        ev.push(e);
-        if last {
-            break;
-        }
-    }
-    assert!(matches!(ev.last(), Some(ChatEvent::Cancelled)), "{:?}", ev.last());
-    std::thread::sleep(Duration::from_millis(300)); // the unsubscribe goes out on its own thread
-    assert!(stderr(&a).contains("unsubscribed kid-1"), "{}", stderr(&a));
 }
 
 #[test]
@@ -834,8 +844,9 @@ fn dynamic_tool_json_matches_the_pinned_codex_schema() {
     // the replies of item/tool/call
     let resp_schema = &snap["DynamicToolCallResponse"];
     let png = tools::Output { text: "t".into(), image: Some(vec![1]), ..Default::default() };
+    let items_schema = &resp_schema["definitions"]["DynamicToolCallContentItems"]; // one of the three forms of a reply
     for r in [tools::response(&Ok(png)), tools::response(&Err("e".into()))] {
-        assert_eq!(keys(&r), required(resp_schema));
+        assert_eq!(keys(&r), required(items_schema));
         for item in r["contentItems"].as_array().unwrap() {
             let ty = item["type"].as_str().unwrap();
             let def = resp_schema["definitions"]["DynamicToolCallOutputContentItem"]["oneOf"]
