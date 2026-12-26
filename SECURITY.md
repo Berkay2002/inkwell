@@ -19,6 +19,9 @@ Inkwell opens untrusted PDFs, so these matter most:
 - an escape from the form-JavaScript sandbox ([docs/forms-js.md](docs/forms-js.md))
 - a bypass of signature or certificate validation ([docs/sign.md](docs/sign.md))
 - path or command injection in how the assistant launches the Codex or Claude Code CLI ([docs/ai-claude.md](docs/ai-claude.md))
+- the local server for other AI apps ([docs/connect.md](docs/connect.md)): anything that listens while its switch is
+  off, reads a document the user did not allow, changes one without Apply, or reaches it from a web page or another
+  Windows account
 - redaction that leaves the removed content recoverable, or encryption and permissions that do not hold
   ([docs/protect.md](docs/protect.md))
 

@@ -37,6 +37,7 @@ import { ActionWizard } from "./components/ActionWizard";
 import { CombineSheet } from "./components/CombineSheet";
 import { DocJsSheet } from "./components/DocJsSheet";
 import { StampsManager } from "./components/comments/StampsManager";
+import { ConnectSheet } from "./components/connect/ConnectSheet";
 import { LabelsSheet, TransitionsSheet } from "./components/OrganizePlus";
 import { Presentation } from "./components/Presentation";
 import { ToolsPanel } from "./components/ToolsPanel";
@@ -316,6 +317,7 @@ export default function App() {
       </Guard>
       <Guard name="Stamps" variant="overlay">
         <StampsManager />
+        <ConnectSheet />
       </Guard>
       <Guard name="Page labels" variant="overlay">
         <LabelsSheet />

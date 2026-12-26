@@ -17,6 +17,7 @@ import * as edits from "./edit";
 import { stepZoom } from "./layout";
 import { togglePageDark } from "./pageDark";
 import { useBatch } from "./batchStore";
+import { useConnect } from "./connect";
 import { useConvert } from "./convertStore";
 import { useMarks } from "./marksStore";
 import { useProtect } from "./protectStore";
@@ -143,6 +144,7 @@ export const commands: Command[] = [
   { id: "merge", title: "Combine files…", run: () => edits.combineFiles() },
   { id: "create-portfolio", title: "Create PDF Portfolio…", run: () => void createPortfolio() },
   { id: "custom-stamps", title: "Custom stamps…", run: () => useStamps.getState().openManager() },
+  { id: "other-apps", title: "Use Inkwell from other apps…", run: () => useConnect.getState().openSettings(true) },
   { id: "doc-javascript", title: "Document JavaScript…", needsDoc: true, run: withDoc((d) => useDocJs.getState().open(d.id)) },
   {
     id: "page-labels",

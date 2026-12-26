@@ -56,4 +56,7 @@ Every edit appears as a card you apply or reject, and each is one undo step. Thr
 approval: ask for every edit, ask only for destructive or permanent changes, or ask only for permanent ones. The assistant never
 saves the file; you do. Details: [ai-actions](ai-actions.md), [ai-claude](ai-claude.md).
 
+Or start in the AI's own app: Claude Desktop, Claude Code and Codex can work in the document open in Inkwell, off until you
+switch it on, with a question for each document and a card for each change ([connect](connect.md)).
+
 Adobe and Acrobat are trademarks of Adobe Inc. Inkwell is not affiliated with or endorsed by Adobe.

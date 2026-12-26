@@ -328,7 +328,7 @@ export function Gate({ doc }: { doc: number }) {
 }
 
 /** A small button that puts `text` on the clipboard and says so. */
-function CopyButton({ text, label }: { text: string; label: string }) {
+export function CopyButton({ text, label }: { text: string; label: string }) {
   const [done, setDone] = useState(false);
   return (
     <button

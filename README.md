@@ -4,7 +4,9 @@ A free, open-source alternative to Adobe Acrobat Pro for Windows: every Acrobat 
 
 The built-in AI assistant uses your own subscription: it drives the Codex (ChatGPT) or Claude Code CLI you already have
 signed in on your PC, with no API key, and by default every edit it proposes waits for your approval
-([how it works](docs/acrobat-coverage.md#the-assistant-uses-your-own-ai-subscription)).
+([how it works](docs/acrobat-coverage.md#the-assistant-uses-your-own-ai-subscription)). It also works the other way round:
+Claude Desktop, Claude Code and Codex can work in the PDF you have open in Inkwell, once you switch that on
+([connect](docs/connect.md)).
 
 Tauri 2 (WebView2) shell, Rust engine on a patched MuPDF, React + TypeScript + Vite UI.
 
@@ -13,7 +15,7 @@ Tauri 2 (WebView2) shell, Rust engine on a patched MuPDF, React + TypeScript + V
 ## Privacy
 
 No accounts, no telemetry. The only outside connection is the optional assistant, which runs your own signed-in Codex or
-Claude Code CLI.
+Claude Code CLI. Other AI apps on your computer can reach a document only after you switch that on and allow that document.
 
 ## Features
 
@@ -36,7 +38,8 @@ How it compares with Acrobat Pro, area by area, including what is still missing:
 - Batch actions ([batch](docs/batch.md))
 - Header/footer, watermark, Bates ([marks](docs/marks.md))
 - Measure ([measure](docs/measure.md))
-- Optional assistant ([ai-actions](docs/ai-actions.md), [ai-claude](docs/ai-claude.md))
+- Optional assistant ([ai-actions](docs/ai-actions.md), [ai-claude](docs/ai-claude.md)), and Inkwell from
+  Claude Desktop, Claude Code and Codex ([connect](docs/connect.md))
 
 ## Build and run
 
